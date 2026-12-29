@@ -266,6 +266,7 @@ text=$(redacted <<END
 keep-this ask-me-something-about-long-names $gh ($aws) KEY=$ant $pat
 postgres://app:hunter2@db/x redis://:hunter3@cache amqp://u:hun/ter4@mq
 see http://localhost:3000/@vite/client and ssh://git@example.com:22/x
+and http://[::1]:3000/@x
 END
 )
 for secret in "$gh" "$aws" "$ant" "$pat" hunter2 hunter3 ter4; do
@@ -273,6 +274,7 @@ for secret in "$gh" "$aws" "$ant" "$pat" hunter2 hunter3 ter4; do
 done
 ok 'normal text stays' has "$text" 'keep-this ask-me-something-about-long-names [removed: secret]'
 ok 'URLs without a password stay' has "$text" 'http://localhost:3000/@vite/client and ssh://git@example.com:22/x'
+ok 'nor does an IPv6 address change' has "$text" 'http://[::1]:3000/@x'
 ok 'the user is told' has "$(cat "$tmp/err")" 'looked like a secret was removed'
 
 begin="-----BEGIN RSA PRIVATE" end="-----END RSA PRIVATE"

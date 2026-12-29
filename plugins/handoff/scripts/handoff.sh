@@ -176,7 +176,7 @@ hook() {
 redact() {
   redact_keys | sed -E \
     -e 's/(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)/\1[removed: secret]/g' \
-    -e 's#(://[^/:@[:space:]]*):([^/[:space:]]+|[0-9]*[^0-9/?\#@[:space:]][^@[:space:]]*)@#\1:[removed: secret]@#g'
+    -e 's#(://[^][/:@[:space:]]*):([^/[:space:]]+|[0-9]*[^0-9/?\#@[:space:]][^@[:space:]]*)@#\1:[removed: secret]@#g'
 }
 
 # Removes what follows the BEGIN line of a private key for as long as it looks
