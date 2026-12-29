@@ -95,7 +95,8 @@ Change them in `/config`.
 ## Requirements and tests
 
 Needs Claude Code 2.1.287 or later, the first version with mods (plugins that run code inside Claude Code). The automated
-tests pass on Linux with 2.1.287, 2.1.323 and 2.1.358. macOS and Windows are not tested.
+tests pass on Ubuntu and on macOS 26 (Apple silicon) with 2.1.287, 2.1.339 and 2.1.358. Nobody has used the plugin in a live
+session on a Mac yet. Windows and Intel Macs are not tested.
 
 ## License
 

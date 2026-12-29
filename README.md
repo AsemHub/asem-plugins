@@ -43,7 +43,8 @@ claude plugin install iss-recall@asem-plugins
 - **Company accounts:** on Team and Enterprise logins, and on machines with managed settings, Claude Code skips some plugin
   hooks by default. This limits parts of `handoff-autopilot`; its README says which.
   [Details in the Claude Code docs](https://code.claude.com/docs/en/plugins/mods/admin).
-- **Tested** on Linux only. Each README names the Claude Code versions.
+- **Tested:** the automated tests pass on Ubuntu and on macOS 26 (Apple silicon). Nobody has used the plugins in a live
+  session on a Mac yet. Windows and Intel Macs are not tested. Each README names the Claude Code versions.
 
 ## Development
 

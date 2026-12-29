@@ -108,15 +108,18 @@ sh plugins/handoff/scripts/handoff.sh load /path/to/project
 
 ## What was tested
 
-It needs Claude Code 2.1.287 or later. Tested on one Linux machine, with bash 5 as `sh` and Claude Code 2.1.358:
+It needs Claude Code 2.1.287 or later.
 
-- The automated tests in `tests/`. The test of the small mod also passes with 2.1.287.
+The automated tests in `tests/` pass on Ubuntu and on macOS 26 (Apple silicon), with the `sh` of each system and Claude Code 2.1.287, 2.1.339 and 2.1.358.
+
+The rest was tested on one Linux machine, with bash 5 as `sh` and Claude Code 2.1.358:
+
 - Real Claude Code processes, run without a terminal (`-p`) and with a stand-in for the model. A note is saved without a permission prompt in the permission modes `default`, `acceptEdits` and `dontAsk`. It is loaded in a new session and after `/clear`, but not again when a session is resumed or forked. Another mod can read the contract and save a note.
 - One interactive terminal session, also with a stand-in for the model: the skill saves in `default` mode, and the note is loaded after `/clear`.
 - The script's tests also pass with busybox's `ash`, `awk` and `sed`.
 - Speed: loading takes a few hundredths of a second, also with thousands of notes in the folder.
 
-Not tested: how good the notes of a real model are, `/cd`, compaction, auto mode, the sandbox, a Team or Enterprise login, macOS, Windows, and other shells. The script is written for macOS's bash 3.2 and BSD tools. On Windows it should need Git Bash; without it, no note is loaded and the skill cannot save.
+Not tested: how good the notes of a real model are, `/cd`, compaction, auto mode, the sandbox, a Team or Enterprise login, a live session on a Mac, Intel Macs, Windows, and other shells. On Windows it should need Git Bash; without it, no note is loaded and the skill cannot save.
 
 To run the tests:
 

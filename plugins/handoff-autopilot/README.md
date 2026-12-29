@@ -93,9 +93,9 @@ If your organization allows only its own mods, this plugin does not run. The han
 
 ## What was tested
 
-The automated tests in `tests/` pass on Linux with Claude Code 2.1.339 and 2.1.358. They use Claude Code's own test kit, with stand-ins for the model and the handoff plugin. Run them with `claude plugin test .` (no login needed). Runs were also tried in a real terminal session with a fake model.
+The automated tests in `tests/` pass on Ubuntu and on macOS 26 (Apple silicon) with Claude Code 2.1.339 and 2.1.358. They use Claude Code's own test kit, with stand-ins for the model and the handoff plugin. Run them with `claude plugin test .` (no login needed). Runs were also tried in a real terminal session on Linux with a fake model.
 
-Not tested: a company login (the section above follows the documentation), macOS, Windows, and how good a real model's automatic notes are.
+Not tested: a company login (the section above follows the documentation), a live session on a Mac, Intel Macs, Windows, and how good a real model's automatic notes are.
 
 ## License
 
