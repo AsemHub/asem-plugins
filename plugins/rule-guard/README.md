@@ -62,7 +62,8 @@ Lists are separated by spaces, so names with spaces can't be listed.
 
 - It is a helper, not a security boundary. If git is missing or an unexpected error occurs, the edit goes through. Use branch
   protection on your git host for rules that must hold.
-- Only the commands in the table are recognised. Aliases, scripts (`./deploy.sh`, `npm run deploy`) and SQL read from a file are not.
+- Only the commands in the table are recognised. Aliases, scripts (`./deploy.sh`, `npm run deploy`) and SQL read from a file are not,
+  and a command of more than 100,000 characters is not read.
 - In a new repository without a commit, edits on `main` are allowed.
 - It needs git 2.31 or later.
 - The last 200 decisions are kept on your machine, with file paths and branch names.

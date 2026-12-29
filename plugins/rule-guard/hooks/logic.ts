@@ -1,6 +1,6 @@
 // Pure decisions, no `$`: what a shell command does, and which edits and commits deserve a word.
 
-import { gitCall, isNamed, options, resolvePath } from './shell'
+import { gitCall, isNamed, options, parseShell, resolvePath } from './shell'
 import type { Command } from './shell'
 
 export type ExternalKind = { kind: string; hint: string }
@@ -19,35 +19,50 @@ const HINTS: Record<string, string> = {
 
 const WRITE_METHOD = /^(POST|PUT|PATCH|DELETE)$/i
 const SQL_WRITE = /\b(INSERT\s+(OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|TRUNCATE\s|(CREATE|DROP|ALTER)\s+\w)/i
-const REMOTE_WRITE = /\b(restart|reload|stop|start|kill|rm|mv|cp|tee|sed\s+-i|git\s+(pull|reset|checkout|merge|switch)|pm2\s+(delete|save)|systemctl\s+(enable|disable)|docker\s+(run|compose|pull)|npm\s+(i|install|ci)|pip\s+install|apt(-get)?\s+install)\b|(?<![0-9&<>])>>?\s*(?!\/dev\/)[\w/~.]/
+/** Commands that change something on the machine they run on; looked for in what `ssh` runs. */
+const MACHINE_WRITE: [RegExp, RegExp][] = [
+  [/^(kill|pkill|rm|mv|cp|tee|reboot|shutdown)$/, /^/],
+  [/^sed$/, /^(-[a-zA-Z]*i|--in-place)/],
+  [/^git$/, /^(pull|reset|checkout|merge|switch)$/],
+  [/^pm2$/, /^save$/],
+  [/^docker$/, /^(run|compose|pull|start|stop|restart|rm)$/],
+  [/^(npm|pnpm|yarn)$/, /^(i|install|ci)$/],
+  [/^(pip3?|apt|apt-get|dnf|brew)$/, /^(install|remove|upgrade)$/],
+]
+
+const changesMachine = (c: Command): boolean => {
+  const { argv, writes } = c
+  if (kindOf(c) !== undefined || writes.some(w => !w.startsWith('/dev/'))) return true
+  return MACHINE_WRITE.some(([name, arg]) => name.test(argv[0] ?? '') && argv.slice(1).some(a => arg.test(a)))
+}
 
 /** First words (after flags) that publish, deploy or change a remote system, per program. */
 const DEPLOY = new Map(Object.entries({
-  vercel: /^(deploy|promote|rollback)\b|--prod\b/,
+  vercel: /^(deploy|redeploy|promote|rollback)\b|^(--(prod|yes|prebuilt|target)\b.*)?$/, // plain `vercel` deploys
   netlify: /^deploy\b/,
   firebase: /^deploy\b/,
   wrangler: /^(deploy|publish)\b/,
   fly: /^deploy\b/,
   flyctl: /^deploy\b/,
-  npm: /^publish\b/,
-  pnpm: /^publish\b/,
+  npm: /^((?!run )\S+ )?publish\b/,
+  pnpm: /^((?!run )\S+ )?publish\b/,
   yarn: /^(npm )?publish\b/,
   bun: /^publish\b/,
   cargo: /^publish\b/,
   gem: /^push\b/,
   twine: /^upload\b/,
   docker: /^(\S+ )?push\b/,
-  kubectl: /^(\S+ )?(apply|create|delete|patch|replace|scale)\b/,
+  kubectl: /^(\S+ )?(apply|create|delete|patch|replace|scale|rollout (restart|undo))\b/,
   terraform: /^(apply|destroy)\b/,
   tofu: /^(apply|destroy)\b/,
 }))
 
 const isGitHistory = (sub: string, args: string[]): boolean => {
   const has = (re: RegExp) => args.some(a => re.test(a))
-  if (sub === 'merge' || sub === 'rebase' || sub === 'cherry-pick' || sub === 'revert') return !has(/^--(abort|quit)$/)
+  if (sub === 'merge' || sub === 'rebase' || sub === 'cherry-pick' || sub === 'revert') return !has(/^--(abort|quit|show-current-patch)$/)
   if (sub === 'reset') return has(/^--hard$/)
   if (sub === 'branch') return has(/^(-[dDmM]|--delete|--move)$/)
-  if (sub === 'tag') return args.length > 0 && !has(/^(-l|--list|-n\d*|-v|--verify|--contains|--no-contains|--points-at|--merged|--no-merged)(=|$)/)
+  if (sub === 'tag') return args.length > 0 && !has(/^(-l|--list|-n\d*|-v|--verify|--contains|--no-contains|--points-at|--merged|--no-merged|--sort|--format)(=|$)/)
   return false
 }
 
@@ -83,6 +98,7 @@ const isGraphqlRead = ({ argv, stdin }: Command): boolean => {
 const kindOf = (c: Command): string | undefined => {
   const { argv, stdin } = c
   const name = argv[0] ?? ''
+  if (argv.includes('--help')) return undefined
   const git = gitCall(c)
   if (git) {
     if (git.sub === 'push') return git.args.some(a => a === '-n' || a === '--dry-run') ? undefined : 'git-push'
@@ -94,7 +110,9 @@ const kindOf = (c: Command): string | undefined => {
   if (name === 'ssh') {
     const rest = argv.slice(1)
     while (rest[0]?.startsWith('-')) if (/^-[BbcDEeFIiJLlmOopQRSWw]$/.test(rest.shift() ?? '')) rest.shift()
-    return REMOTE_WRITE.test(`${rest.slice(1).join(' ')} ${stdin}`) ? 'ssh-write' : undefined
+    // ssh joins its arguments with spaces and gives them to the remote shell.
+    const remote = parseShell(`${rest.slice(1).join(' ')}${stdin && `\n${stdin}`}`, undefined, '~')
+    return remote.some(changesMachine) ? 'ssh-write' : undefined
   }
   const words = argv.slice(1).filter(a => !a.startsWith('-'))
   if (name === 'systemctl') return /^(start|stop|restart|reload|enable|disable)$/.test(words[0] ?? '') ? 'service' : undefined

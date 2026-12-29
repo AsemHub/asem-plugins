@@ -21,25 +21,67 @@ const WRAPPERS = new Map([
   ['env', /^-[uC]$/],
   ['nice', /^-n$/],
   ['timeout', /^-[ks]$/],
-  ...['time', 'nohup', 'command', 'exec', 'npx', 'bunx', 'then', 'do', 'else', 'if', 'while', '!', '{'].map(w => [w, /^$/] as const),
+  ['xargs', /^-[aEdILnPs]$/],
+  ...['time', 'nohup', 'command', 'exec', 'npx', 'bunx', 'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{'].map(w => [w, /^$/] as const),
 ])
 const MAX_LENGTH = 100_000
 const MAX_DEPTH = 5
+const MAX_PATH = 4096
+const MAX_NESTING = 50
 
 /** True for a path or word that is written out, without variables or substitutions. */
 export const isNamed = (word: string): boolean => word !== '' && !/[$`]/.test(word)
 
-/** The end of a `(`...`)` that opens at `start`, quotes respected. */
-const closing = (s: string, start: number): number => {
+/** Where the text inside double quotes that starts at `from` ends. */
+const endOfQuoted = (s: string, from: number, level = 0): number => {
+  let i = from
+  for (; i < s.length && s[i] !== '"'; i++) {
+    if (s[i] === '\\') i++
+    else if (s[i] === '$' && s[i + 1] === '(') i = closing(s, i + 1, level + 1)
+  }
+  return i
+}
+
+/** The end of a `(...)` that opens at `start`. Quotes, comments and heredocs in it are respected. */
+const closing = (s: string, start: number, level = 0): number => {
+  if (level > MAX_NESTING) return s.length
+  const isArithmetic = s[start + 1] === '('
+  const tags: { tag: string; dash: boolean }[] = []
   let depth = 0
   for (let i = start; i < s.length; i++) {
     const c = s[i]
     if (c === '\\') i++
-    else if (c === "'") i = endOf(s, "'", i + 1)
     else if (c === '(') depth++
-    else if (c === ')' && --depth === 0) return i
+    else if (c === ')') {
+      if (--depth === 0) return i
+    } else if (isArithmetic) continue
+    else if (c === "'") i = endOf(s, "'", i + 1)
+    else if (c === '"') i = endOfQuoted(s, i + 1, level)
+    else if (c === '#' && /\s/.test(s[i - 1] ?? '')) i = endOf(s, '\n', i) - 1
+    else if (c === '<' && s.startsWith('<<<', i)) i += 2
+    else if (c === '<' && s[i + 1] === '<') {
+      const m = /^<<(-?)[ \t]*(?:'([^'\n]*)'|"([^"\n]*)"|([^\s;&|<>()]+))/.exec(s.slice(i, i + 200))
+      if (m) {
+        tags.push({ tag: m[2] ?? m[3] ?? m[4] ?? '', dash: m[1] === '-' })
+        i += m[0].length - 1
+      }
+    } else if (c === '\n') {
+      for (const h of tags.splice(0)) i = heredocEnd(s, i, h.tag, h.dash)
+    }
   }
   return s.length
+}
+
+/** Reads a heredoc whose first line follows the newline at `at`. Gives the end of its last line. */
+const heredocEnd = (s: string, at: number, tag: string, dash: boolean, onLine?: (line: string) => void): number => {
+  while (at < s.length) {
+    const end = endOf(s, '\n', at + 1)
+    const line = s.slice(at + 1, end)
+    at = end
+    if ((dash ? line.replace(/^\t+/, '') : line) === tag) break
+    onLine?.(line)
+  }
+  return at
 }
 
 const endOf = (s: string, quote: string, from: number): number => {
@@ -47,8 +89,9 @@ const endOf = (s: string, quote: string, from: number): number => {
   return i < 0 ? s.length : i
 }
 
-const split = (s: string): { commands: Raw[]; nested: string[] } => {
-  const commands: Raw[] = []
+/** `(` and `)` in the list mark a subshell, whose `cd` does not count after it. */
+const split = (s: string): { commands: (Raw | '(' | ')')[]; nested: string[] } => {
+  const commands: (Raw | '(' | ')')[] = []
   const nested: string[] = []
   let cur: Raw = { words: [], writes: [], stdin: '' }
   let word: string | undefined
@@ -72,7 +115,8 @@ const split = (s: string): { commands: Raw[]; nested: string[] } => {
   /** `$(...)` and backticks: kept in the word as written, and read as commands of their own. */
   const substitution = (i: number): number => {
     const end = s[i] === '`' ? endOf(s, '`', i + 1) : closing(s, i + 1)
-    nested.push(s.slice(s[i] === '`' ? i + 1 : i + 2, end))
+    // `$((...))` is arithmetic and runs nothing.
+    if (!s.startsWith('$((', i)) nested.push(s.slice(s[i] === '`' ? i + 1 : i + 2, end))
     word = (word ?? '') + s.slice(i, end + 1)
     return end
   }
@@ -99,18 +143,12 @@ const split = (s: string): { commands: Raw[]; nested: string[] } => {
       i = endOf(s, '\n', i) - 1
     } else if (c === '\n') {
       endCommand()
-      for (const h of heredocs) {
-        while (i < s.length) {
-          const end = endOf(s, '\n', i + 1)
-          const line = s.slice(i + 1, end)
-          i = end
-          if ((h.dash ? line.replace(/^\t+/, '') : line) === h.tag) break
-          h.of.stdin += `${line}\n`
-        }
-      }
+      for (const h of heredocs) i = heredocEnd(s, i, h.tag, h.dash, line => (h.of.stdin += `${line}\n`))
       heredocs = []
     } else if (c === ' ' || c === '\t' || c === '\r') {
       endWord()
+    } else if ((c === '>' || c === '<') && cur.words.includes('[[')) {
+      word = (word ?? '') + c // a comparison
     } else if (c === '>' || c === '<' || (c === '&' && s[i + 1] === '>')) {
       // `2>` and `10>`: the number belongs to the redirect, not to the arguments.
       if (word !== undefined && /^\d+$/.test(word)) word = undefined
@@ -123,7 +161,12 @@ const split = (s: string): { commands: Raw[]; nested: string[] } => {
       else if (op === '<<-') next = 'dashtag'
       else if (op.startsWith('<') || (op === '>&' && /[\d-]/.test(s[i + 1] ?? ''))) next = 'skip'
       else next = 'write'
-    } else if (c === ';' || c === '&' || c === '|' || c === '(' || c === ')') {
+    } else if (c === '(' && s[i + 1] === '(' && word === undefined && cur.words.length === 0) {
+      i = closing(s, i)
+    } else if (c === '(' || c === ')') {
+      endCommand()
+      commands.push(c)
+    } else if (c === ';' || c === '&' || c === '|') {
       endCommand()
     } else {
       word = (word ?? '') + c
@@ -149,22 +192,41 @@ const withoutWrappers = (words: string[]): string[] => {
   return words.slice(i)
 }
 
+/** Shell code given to another shell: `bash -c '...'`, `bash <<EOF`, `eval '...'`. */
+const scriptOf = (argv: string[], stdin: string): string | undefined => {
+  if (argv[0] === 'eval') return argv.slice(1).join(' ')
+  if (!/^(bash|sh|zsh|dash)$/.test(argv[0] ?? '')) return undefined
+  const c = argv.findIndex(a => /^-[a-z]*c$/.test(a))
+  if (c > 0) return argv[c + 1]
+  return argv.slice(1).every(a => a.startsWith('-')) ? stdin : undefined
+}
+
 /** The programs a command line runs, in order, each with the folder it runs in. */
 export const parseShell = (line: string, cwd: string | undefined, home: string, depth = 0): Command[] => {
   if (line.length > MAX_LENGTH || depth > MAX_DEPTH) return []
   const { commands, nested } = split(line)
   const out: Command[] = []
   let dir: string | undefined = cwd
+  const outer: (string | undefined)[] = []
   for (const raw of commands) {
+    if (raw === '(') {
+      outer.push(dir)
+      continue
+    }
+    if (raw === ')') {
+      if (outer.length) dir = outer.pop()
+      continue
+    }
     const words = withoutWrappers(raw.words).map(w => expandHome(w, home))
     const argv = words.length ? [(words[0] as string).replace(/^.*\/(?=.)/, ''), ...words.slice(1)] : []
     if (argv[0] === 'cd') {
       const to = argv[1] ?? home
       dir = !isNamed(to) || to === '-' ? undefined : to.startsWith('/') || dir !== undefined ? resolvePath(to, dir ?? '/') : undefined
+      if (dir !== undefined && dir.length > MAX_PATH) dir = undefined
     }
     out.push({ argv, writes: raw.writes.map(w => expandHome(w, home)), stdin: raw.stdin, dir })
-    const c = /^(bash|sh|zsh|dash)$/.test(argv[0] ?? '') ? argv.findIndex(a => /^-[a-z]*c$/.test(a)) : -1
-    if (c > 0) out.push(...parseShell(argv[c + 1] ?? '', dir, home, depth + 1))
+    const script = scriptOf(argv, raw.stdin)
+    if (script) out.push(...parseShell(script, dir, home, depth + 1))
   }
   for (const inner of nested) out.push(...parseShell(inner, cwd, home, depth + 1))
   return out

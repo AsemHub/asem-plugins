@@ -23,6 +23,12 @@ describe('logic: what a command does, judged without its strings and heredocs', 
       ['sudo -n git push', ['git-push']],
       ['bash -lc "npm test && git push"', ['git-push']],
       ['url=$(git push 2>&1)', ['git-push']],
+      ["git commit -m \"$(cat <<'EOF'\nfix: don't do (it\nEOF\n)\" && git push", ['git-push']],
+      ['$(echo "a ) b") && git push', ['git-push']],
+      ['until git push; do sleep 1; done', ['git-push']],
+      ['if a; then b; elif git push; then c; fi', ['git-push']],
+      ['eval "git push" ; bash <<EOF\ngh pr merge 3\nEOF', ['git-push', 'gh-write']],
+      ['echo main | xargs -n 1 git push origin', ['git-push']],
       ['git merge --ff-only feat', ['git-history']],
       ['git reset --hard HEAD~1; git tag v1', ['git-history']],
       ['gh pr create --title x', ['gh-write']],
@@ -43,6 +49,10 @@ describe('logic: what a command does, judged without its strings and heredocs', 
       ['sqlite3 app.db "UPDATE users SET a = 1"', ['database']],
       ['psql app <<SQL\nINSERT INTO t VALUES (1);\nSQL', ['database']],
       ['vercel --prod', ['deploy']],
+      ['vercel', ['deploy']],
+      ['npm --workspace a publish', ['deploy']],
+      ['kubectl rollout restart deploy/web', ['deploy']],
+      ["ssh host bash <<'EOF'\nsystemctl restart web\nEOF", ['ssh-write']],
       ['kubectl -n web apply -f x.yaml', ['deploy']],
       ['pnpm publish && docker push a/b', ['deploy']],
       ['terraform apply -auto-approve', ['deploy']],
@@ -63,6 +73,13 @@ describe('logic: what a command does, judged without its strings and heredocs', 
       'git merge-base --is-ancestor a b',
       'git merge --abort',
       'git tag -l',
+      'git tag --sort=-creatordate',
+      'git merge --help',
+      'git rebase --show-current-patch',
+      'vercel ls',
+      'vercel --version',
+      'npm run publish-docs',
+      "ssh host 'ps aux | grep stop'",
       'gh pr view 3',
       'gh api repos/a/b',
       "gh api graphql -f query='{ viewer { login } }'",
@@ -104,10 +121,12 @@ describe('logic: what a command does, judged without its strings and heredocs', 
     expect(files('git commit -m "a <a@example.com> b"')).toEqual([])
     expect(files("python3 - <<'EOF'\np='a/b.py'; s=open(p).read()\nopen(p,'w').write(s)\nEOF")).toEqual(['/w/a/b.py'])
     expect(files('cat > $R/out.log')).toEqual([])
+    expect(files('(cd a; ls); echo x > f')).toEqual(['/w/f'])
+    expect(files('[[ $a > b ]] && echo $((a > 3)); ((a > 4))')).toEqual([])
     expect(files('cd "$R" && echo x > out.log')).toEqual([])
   })
   test('unfinished or very long input ends quickly', () => {
-    for (const c of ['echo "a', "echo 'a", 'echo $(a', 'cat <<EOF\nx', 'a `b', '$('.repeat(5000), 'x\\']) expect(Array.isArray(parse(c))).toBe(true)
+    for (const c of ['echo "a', "echo 'a", 'echo $(a', 'cat <<EOF\nx', 'a `b', '$('.repeat(5000), 'x\\', '$((', '(((', 'cd a;'.repeat(20000), '"$('.repeat(20000)]) expect(Array.isArray(parse(c))).toBe(true)
   })
   test('paths, worktrees and the trunk list', () => {
     expect(isExempt(`${HOME}/.claude/skills/x/SKILL.md`, HOME)).toBe(true)
