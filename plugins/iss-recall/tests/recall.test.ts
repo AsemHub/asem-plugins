@@ -278,6 +278,11 @@ test('the same line with exit status 0 gets nothing, though it prints the error 
   expect(await noteAfter($, on, COMPOUND, `${SOURCE}\n--- run ---\nbuilt 3 pages\nexit=0\n## main`)).toBe('')
 })
 
+test('passing tests get nothing, though a test name holds the error text', async ($, on) => {
+  const text = `✓ stops with "${SHOP_ERR}"\n12 passed, 0 failed\nexit=0`
+  expect(await noteAfter($, on, 'npm test; echo "exit=$?"', text)).toBe('')
+})
+
 test('a line that succeeds and prints no exit status costs nothing', async ($, on) => {
   const w = world(on)
   w.files[FILE] = SHOP
