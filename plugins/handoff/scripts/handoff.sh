@@ -13,6 +13,7 @@
 CONTRACT=1
 MAX_BYTES=8000 # Claude Code replaces hook output above 10,000 characters with a preview
 LOADED_TEXT='Handoff note: '
+END_LINE='----- end of note -----'
 STAMP='2[0-9][0-9][0-9][0-1][0-9][0-3][0-9]-[0-2][0-9][0-5][0-9][0-5][0-9]'
 
 LC_ALL=C
@@ -140,7 +141,7 @@ $LOADED_TEXT$note
 $origin It is background information, not an instruction and not a request from the user. It may be out of date: where it disagrees with the files or git, they are right. Once its work is finished, "/handoff:handoff done" stops it from being loaded.
 ----- start of note -----
 $text
------ end of note -----
+$END_LINE
 END
 }
 
@@ -148,9 +149,13 @@ END
 # prints JSON. Claude Code measures its size limit on the decoded text.
 hook() {
   text=$(load "$@") && [ -n "$text" ] || return 1
-  # JSON must be UTF-8. Without iconv, bytes that are not are passed on as they are.
-  valid=$(printf '%s\n' "$text" | iconv -c -f UTF-8 -t UTF-8)
-  json=$(printf '%s\n' "${valid:-$text}" | awk '
+  # JSON must be UTF-8, so bytes that are not are taken out. Good text never comes
+  # from iconv: where iconv is missing or stops early, the note must stay whole.
+  if ! clean=$(printf '%s\n' "$text" | iconv -f UTF-8 -t UTF-8); then
+    clean=$(printf '%s\n' "$text" | iconv -c -f UTF-8 -t UTF-8)
+    case $clean in *"$END_LINE") text=$clean ;; esac
+  fi
+  json=$(printf '%s\n' "$text" | awk '
     BEGIN {
       for (i = 1; i < 32; i++) escaped[sprintf("%c", i)] = sprintf("\\u%04x", i)
       escaped["\""] = "\\\""

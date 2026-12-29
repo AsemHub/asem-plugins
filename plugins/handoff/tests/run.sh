@@ -270,6 +270,13 @@ $pad$wide
 -----"
     ok "and handed over unchanged (shift ${#pad})" same "$(handoff hook "$p" | decode)" "$text"
   done
+  # iconv only cleans up bad bytes: when it fails, a good note must not get shorter.
+  mkdir "$tmp/iconv"
+  for stub in 'head -c 1000; exit 1' 'exit 1' 'head -c 1000'; do
+    printf '#!/bin/sh\n%s\n' "$stub" >"$tmp/iconv/iconv"
+    chmod +x "$tmp/iconv/iconv"
+    ok "an iconv that does '$stub' changes nothing" same "$(PATH="$tmp/iconv:$PATH" handoff hook "$p" | decode)" "$text"
+  done
   p="$tmp/js\"on \\ü"
   sleep 1
   printf 'bad \377\303 bytes\n' | handoff save "$p" >/dev/null
