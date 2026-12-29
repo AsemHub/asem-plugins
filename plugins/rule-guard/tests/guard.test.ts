@@ -50,6 +50,13 @@ describe('logic: what a command does, judged without its strings and heredocs', 
       ['psql app <<SQL\nINSERT INTO t VALUES (1);\nSQL', ['database']],
       ['vercel --prod', ['deploy']],
       ['vercel', ['deploy']],
+      ['vercel ./dir', ['deploy']],
+      ['vercel --token x', ['deploy']],
+      ['pnpm dlx vercel --prod', ['deploy']],
+      ['docker build --push -t a/b .', ['deploy']],
+      ['/usr/bin/sudo git push', ['git-push']],
+      ['ssh host reboot', ['ssh-write']],
+      ['ssh host "sudo reboot"', ['ssh-write']],
       ['npm --workspace a publish', ['deploy']],
       ['kubectl rollout restart deploy/web', ['deploy']],
       ["ssh host bash <<'EOF'\nsystemctl restart web\nEOF", ['ssh-write']],
@@ -77,6 +84,11 @@ describe('logic: what a command does, judged without its strings and heredocs', 
       'git merge --help',
       'git rebase --show-current-patch',
       'vercel ls',
+      'vercel env pull',
+      'vercel -v',
+      'rsync -avn a host:/b',
+      'rsync --dry-run a host:/b',
+      'kubectl describe create',
       'vercel --version',
       'npm run publish-docs',
       "ssh host 'ps aux | grep stop'",
@@ -126,7 +138,10 @@ describe('logic: what a command does, judged without its strings and heredocs', 
     expect(files('cd "$R" && echo x > out.log')).toEqual([])
   })
   test('unfinished or very long input ends quickly', () => {
-    for (const c of ['echo "a', "echo 'a", 'echo $(a', 'cat <<EOF\nx', 'a `b', '$('.repeat(5000), 'x\\', '$((', '(((', 'cd a;'.repeat(20000), '"$('.repeat(20000)]) expect(Array.isArray(parse(c))).toBe(true)
+    for (const c of ['echo "a', "echo 'a", 'echo $(a', 'cat <<EOF\nx', 'a `b', '$('.repeat(5000), 'x\\', '$((', '(((', 'cd a;'.repeat(20000), '"$('.repeat(20000), 'ssh h '.repeat(3000)]) {
+      expect(Array.isArray(parse(c))).toBe(true)
+      expect(kinds(c)).toEqual([])
+    }
   })
   test('paths, worktrees and the trunk list', () => {
     expect(isExempt(`${HOME}/.claude/skills/x/SKILL.md`, HOME)).toBe(true)

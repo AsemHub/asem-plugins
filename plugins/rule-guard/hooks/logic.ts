@@ -21,7 +21,7 @@ const WRITE_METHOD = /^(POST|PUT|PATCH|DELETE)$/i
 const SQL_WRITE = /\b(INSERT\s+(OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|TRUNCATE\s|(CREATE|DROP|ALTER)\s+\w)/i
 /** Commands that change something on the machine they run on; looked for in what `ssh` runs. */
 const MACHINE_WRITE: [RegExp, RegExp][] = [
-  [/^(kill|pkill|rm|mv|cp|tee|reboot|shutdown)$/, /^/],
+  [/^(kill|pkill|rm|mv|cp|tee|reboot|poweroff|shutdown)$/, /^/],
   [/^sed$/, /^(-[a-zA-Z]*i|--in-place)/],
   [/^git$/, /^(pull|reset|checkout|merge|switch)$/],
   [/^pm2$/, /^save$/],
@@ -30,15 +30,18 @@ const MACHINE_WRITE: [RegExp, RegExp][] = [
   [/^(pip3?|apt|apt-get|dnf|brew)$/, /^(install|remove|upgrade)$/],
 ]
 
-const changesMachine = (c: Command): boolean => {
+const changesMachine = (c: Command, depth: number): boolean => {
   const { argv, writes } = c
-  if (kindOf(c) !== undefined || writes.some(w => !w.startsWith('/dev/'))) return true
-  return MACHINE_WRITE.some(([name, arg]) => name.test(argv[0] ?? '') && argv.slice(1).some(a => arg.test(a)))
+  if (kindOf(c, depth) !== undefined || writes.some(w => !w.startsWith('/dev/'))) return true
+  return MACHINE_WRITE.some(([name, arg]) => name.test(argv[0] ?? '') && ['', ...argv.slice(1)].some(a => arg.test(a)))
 }
+
+/** What `vercel` does besides deploying; it deploys when none of these is named. */
+const VERCEL_OTHER = 'alias|bisect|blob|build|cache|certs|curl|dev|dns|domains|env|flags|git|help|init|inspect|install|integration|link|list|login|logout|logs|ls|open|project|projects|pull|switch|target|teams|telemetry|whoami'
 
 /** First words (after flags) that publish, deploy or change a remote system, per program. */
 const DEPLOY = new Map(Object.entries({
-  vercel: /^(deploy|redeploy|promote|rollback)\b|^(--(prod|yes|prebuilt|target)\b.*)?$/, // plain `vercel` deploys
+  vercel: new RegExp(`^(deploy|redeploy|promote|rollback)\\b|^(?!(.* )?(${VERCEL_OTHER}|--version)( |$))`),
   netlify: /^deploy\b/,
   firebase: /^deploy\b/,
   wrangler: /^(deploy|publish)\b/,
@@ -51,8 +54,8 @@ const DEPLOY = new Map(Object.entries({
   cargo: /^publish\b/,
   gem: /^push\b/,
   twine: /^upload\b/,
-  docker: /^(\S+ )?push\b/,
-  kubectl: /^(\S+ )?(apply|create|delete|patch|replace|scale|rollout (restart|undo))\b/,
+  docker: /^(\S+ )?push\b| --push\b/,
+  kubectl: /^((?!(get|describe|logs|explain|exec)\b)\S+ )?(apply|create|delete|patch|replace|scale|rollout (restart|undo))\b/,
   terraform: /^(apply|destroy)\b/,
   tofu: /^(apply|destroy)\b/,
 }))
@@ -95,10 +98,10 @@ const isGraphqlRead = ({ argv, stdin }: Command): boolean => {
   return /\bgraphql\b/i.test(all) && !/\bmutation\b/.test(all)
 }
 
-const kindOf = (c: Command): string | undefined => {
+const kindOf = (c: Command, depth = 0): string | undefined => {
   const { argv, stdin } = c
   const name = argv[0] ?? ''
-  if (argv.includes('--help')) return undefined
+  if (argv.includes('--help') || (argv.length === 2 && /^(-h|-v)$/.test(argv[1] ?? ''))) return undefined
   const git = gitCall(c)
   if (git) {
     if (git.sub === 'push') return git.args.some(a => a === '-n' || a === '--dry-run') ? undefined : 'git-push'
@@ -106,13 +109,14 @@ const kindOf = (c: Command): string | undefined => {
   }
   if (name === 'gh') return isGhWrite(c) && !isGraphqlRead(c) ? 'gh-write' : undefined
   if (name === 'curl' || name === 'wget') return isHttpWrite(c) && !isGraphqlRead(c) ? 'http-write' : undefined
+  if (name === 'rsync' && argv.some(a => a === '--dry-run' || /^-[a-zA-Z]*n[a-zA-Z]*$/.test(a))) return undefined
   if (name === 'scp' || name === 'rsync') return /^[^/]+:/.test(argv.at(-1) ?? '') && argv.length > 2 ? 'remote-copy' : undefined
   if (name === 'ssh') {
     const rest = argv.slice(1)
     while (rest[0]?.startsWith('-')) if (/^-[BbcDEeFIiJLlmOopQRSWw]$/.test(rest.shift() ?? '')) rest.shift()
     // ssh joins its arguments with spaces and gives them to the remote shell.
     const remote = parseShell(`${rest.slice(1).join(' ')}${stdin && `\n${stdin}`}`, undefined, '~')
-    return remote.some(changesMachine) ? 'ssh-write' : undefined
+    return depth < 3 && remote.some(r => changesMachine(r, depth + 1)) ? 'ssh-write' : undefined
   }
   const words = argv.slice(1).filter(a => !a.startsWith('-'))
   if (name === 'systemctl') return /^(start|stop|restart|reload|enable|disable)$/.test(words[0] ?? '') ? 'service' : undefined
@@ -125,7 +129,7 @@ const kindOf = (c: Command): string | undefined => {
 
 /** Kinds of outside state a command changes, each once. */
 export const externalKinds = (commands: readonly Command[]): ExternalKind[] =>
-  [...new Set(commands.map(kindOf))].filter(k => k !== undefined).map(kind => ({ kind, hint: HINTS[kind] ?? '' }))
+  [...new Set(commands.map(c => kindOf(c)))].filter(k => k !== undefined).map(kind => ({ kind, hint: HINTS[kind] ?? '' }))
 
 /** The folder of the first `git commit`, or undefined when there is none or its folder is not known. */
 export const commitDir = (commands: readonly Command[]): string | undefined => {

@@ -181,8 +181,9 @@ const withoutWrappers = (words: string[]): string[] => {
   while (i < words.length) {
     const w = words[i] as string
     if (/^[A-Za-z_]\w*=/.test(w)) i++
+    else if (/^(npm|pnpm|yarn|bun)$/.test(w) && /^(dlx|exec|x)$/.test(words[i + 1] ?? '')) i += 2
     else {
-      const withValue = WRAPPERS.get(w)
+      const withValue = WRAPPERS.get(w.replace(/^.*\/(?=.)/, ''))
       if (!withValue) break
       i++
       while (words[i]?.startsWith('-')) if (withValue.test(words[i++] as string)) i++
