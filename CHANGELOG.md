@@ -1,0 +1,10 @@
+# Changelog
+
+Each plugin has its own version number, in its `plugin.json`.
+
+## First public release
+
+- `handoff` 1.0.0
+- `handoff-autopilot` 1.0.0
+- `iss-recall` 1.0.0
+- `rule-guard` 1.0.0

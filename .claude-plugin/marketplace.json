@@ -1,0 +1,27 @@
+{
+  "name": "asem-plugins",
+  "description": "Four Claude Code plugins: handoff notes between sessions, known-issue recall, and guardrails for git and for changes outside your machine.",
+  "owner": { "name": "Asem Alakabani", "url": "https://github.com/AsemHub" },
+  "plugins": [
+    {
+      "name": "handoff",
+      "source": "./plugins/handoff",
+      "description": "Writes a note about the work so far and loads it into the next session."
+    },
+    {
+      "name": "handoff-autopilot",
+      "source": "./plugins/handoff-autopilot",
+      "description": "Shows how close the session is to auto-compaction, and writes the handoff note, checks it and clears the session in one step. Installs handoff too."
+    },
+    {
+      "name": "iss-recall",
+      "source": "./plugins/iss-recall",
+      "description": "When a Bash command fails, points Claude to the matching entry in docs/known-issues.md."
+    },
+    {
+      "name": "rule-guard",
+      "source": "./plugins/rule-guard",
+      "description": "Blocks edits on protected branches, notes large commits, and reminds Claude to check changes outside your machine."
+    }
+  ]
+}
