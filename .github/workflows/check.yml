@@ -24,4 +24,6 @@ jobs:
         with:
           node-version: 22
       - run: npm install --global @anthropic-ai/claude-code@${{ matrix.claude-code }}
+      - run: scripts/check.test.sh
       - run: scripts/check.sh
+        if: ${{ !cancelled() }}
