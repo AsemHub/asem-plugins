@@ -1,0 +1,16 @@
+{
+  "name": "iss-recall",
+  "displayName": "Issue Recall",
+  "version": "1.0.0",
+  "description": "When a Bash command fails, compares the error with the known problems you wrote down in docs/known-issues.md and points Claude to the closest entries.",
+  "author": { "name": "Asem Alakabani", "url": "https://github.com/AsemHub" },
+  "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/iss-recall",
+  "repository": "https://github.com/AsemHub/asem-plugins",
+  "license": "MIT",
+  "keywords": ["debugging", "known-issues", "errors", "documentation"],
+  "userConfig": {
+    "minShared": { "type": "number", "title": "Shared words (minimum)", "description": "How many different words an error must share with an entry. At least one of them must look like a name from code, such as a function, file or error code.", "default": 3 },
+    "minScore": { "type": "number", "title": "Score (minimum)", "description": "How strong a match must be; rare words count more than common ones. Raise it if you get notes that don't fit.", "default": 6 },
+    "maxMatches": { "type": "number", "title": "Entries per failure", "description": "How many entries one note may name (5 at most).", "default": 2 }
+  }
+}
