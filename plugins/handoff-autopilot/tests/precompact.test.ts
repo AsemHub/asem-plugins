@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, RenderElement, SessionContextBreakdown } from 'claude-code'
 
 import { hasShrunk, IDLE_SETTING_PATH, measureOf, preNoteAt, preNoteLead, preNoteSkip, statusText } from '../hooks/logic'
-import { answerHandoff, FOLDER, INFO, noteText, withHandoff } from './fake-handoff'
+import { answerBash, answerHandoff, FOLDER, INFO, noteText, withHandoff } from './fake-handoff'
 import type { Saved } from './fake-handoff'
 
 // A handoff note before Claude Code compacts a nearly full conversation, once per approach to that point.
@@ -41,7 +41,6 @@ function world(on: On, opts: { threshold?: number | null; tokens?: number; isIdl
   let tokens = opts.tokens ?? 100_000
   const threshold = opts.threshold === null ? undefined : (opts.threshold ?? 367_000)
   const files = new Map<string, string>()
-  const mtimes = new Map<string, number>()
   files.set(`${HOME}/.claude.json`, JSON.stringify(opts.isIdleSettingMissing ? {} : { [IDLE_SETTING_PATH[0]]: { [IDLE_SETTING_PATH[1]]: { mode: 'compact' } } }))
   /** What happened, in order: `fork`, `fork-done`, `compact:<trigger>`, `ran:<command>`. */
   const events: string[] = []
@@ -65,25 +64,10 @@ function world(on: On, opts: { threshold?: number | null; tokens?: number; isIdl
       saved.push(input)
       const path = `${FOLDER}/20260102-0304${String(saved.length).padStart(2, '0')}-auto.md`
       files.set(path, noteText({ writtenBy: 'auto', body: input.body }))
-      mtimes.set(path, clock.now())
       return path
     },
   })
   on('fs.read', ($, e) => (files.has(e.path) ? { value: files.get(e.path) ?? '' } : { deny: `ENOENT ${e.path}` }))
-  on('fs.list', ($, e) => {
-    const prefix = `${e.path}/`
-    const names = new Set<string>()
-    for (const p of files.keys()) if (p.startsWith(prefix)) names.add(p.slice(prefix.length).split('/')[0] ?? '')
-    return {
-      value: [...names].map(name => ({
-        name,
-        kind: files.has(`${prefix}${name}`) ? ('file' as const) : ('dir' as const),
-        isLink: false,
-        size: files.get(`${prefix}${name}`)?.length ?? 0,
-        mtimeMs: mtimes.get(`${prefix}${name}`) ?? 0,
-      })),
-    }
-  })
   on('model.fork', async ($, e, next) => {
     events.push('fork')
     // The engine answers `aborted` when the caller's signal aborts (Esc, or the plugin's own timer).
@@ -134,6 +118,7 @@ function world(on: On, opts: { threshold?: number | null; tokens?: number; isIdl
     const { Box } = $.ui.resolve(e)
     return h(Box, null) as RenderElement
   })
+  const runBash = answerBash(on)
   const notes = () => [...files.keys()].filter(p => p.startsWith(`${FOLDER}/`))
   return {
     clock,
@@ -155,10 +140,10 @@ function world(on: On, opts: { threshold?: number | null; tokens?: number; isIdl
       hold = undefined
       release()
     },
-    /** A note the handoff skill wrote, at the clock's now. */
-    handoff: (name: string, o?: Parameters<typeof noteText>[0]) => {
+    /** The handoff skill's Bash call saves a note. */
+    skillSaves: async ($: Engine, name: string, o?: Parameters<typeof noteText>[0]) => {
       files.set(`${FOLDER}/${name}`, noteText(o))
-      mtimes.set(`${FOLDER}/${name}`, clock.now())
+      await runBash($, `${FOLDER}/${name}\n`)
     },
   }
 }
@@ -428,7 +413,7 @@ test('a /handoff note written in this turn covers it: no fork', withHandoff(), a
   await begin($, w)
   await $.turn.start({ text: 'save state', turnId: 't1' })
   await w.clock.advance(1_000)
-  w.handoff('20260102-030500-real-work.md')
+  await w.skillSaves($, '20260102-030500-real-work.md')
   await step($, w, 330_000, 't1')
   await settle($)
   expect(w.forks()).toBe(0)
@@ -499,7 +484,7 @@ test('a fork note never completes a handoff run; the run waits for the fork, the
   expect((await rows($)).find(x => x.stage === 'await-note')).toMatchObject({ ok: true, waited: 1 })
   // The skill's note lands: that one is taken, and /clear follows.
   await w.clock.advance(1_000)
-  w.handoff('20260102-030500-real-work.md')
+  await w.skillSaves($, '20260102-030500-real-work.md')
   await completeTurn($)
   await w.clock.advance(200)
   expect(w.events).toContain('ran:clear')
@@ -548,61 +533,25 @@ test('a small window clamps the lead: point 67k over a 54k start fires above 54k
   expect((await rows($)).find(x => x.stage === 'precompact-fire')).toMatchObject({ gateAt: 60_500 })
 })
 
-test('a fork cut by Esc (aborted) keeps the approach\'s tries: the next step writes the note', withHandoff(), async ($, on) => {
+test('aborted requests count too: two, then the gate gives up, and an interrupted turn starts none', withHandoff(), async ($, on) => {
   const w = world(on)
   await begin($, w)
-  w.reply(ABORTED, ABORTED)
-  await step($, w, 325_000)
-  await settle($)
-  await step($, w, 330_000)
-  await settle($)
-  expect(w.notes()).toHaveLength(0)
-  // Two api-errors would have used both tries; two aborts used none.
-  await step($, w, 335_000)
-  await settle($)
-  expect(w.forks()).toBe(3)
-  expect(w.notes()).toHaveLength(1)
-})
-
-test('triggers that land together share one fork: precompute and the gate, the gate and the backstop', withHandoff(), async ($, on) => {
-  const w = world(on)
-  await begin($, w)
-  // Precompute starts as the context passes the gate: both fire within one step, nothing settled between.
-  w.holdForks()
+  w.reply(...Array.from({ length: 12 }, () => ABORTED))
   w.setTokens(325_000)
-  const stepping = step($, w, 325_000)
-  const precomputing = $.session.compact({ trigger: 'precompute', messages: [M, M, M] })
-  await Promise.all([stepping, precomputing])
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't', reason: 'aborted' })
   await settle($)
-  expect(w.forks()).toBe(1)
-  // The context jumps past the point: the auto compaction lands on the step's fork and joins it.
-  w.setTokens(368_000)
-  const compacting = $.session.compact({ trigger: 'auto', messages: [M, M] })
-  await settle($)
-  expect(w.forks()).toBe(1)
-  w.release()
-  await compacting
-  expect(w.events).toEqual(['compact:precompute', 'fork', 'fork-done', 'compact:auto'])
-  expect(w.notes()).toHaveLength(1)
+  expect(w.forks()).toBe(0)
+  for (let t = 325_000; t < 337_000; t += 1_000) {
+    await step($, w, t)
+    await settle($)
+  }
+  expect(w.forks()).toBe(2)
+  // The compaction itself gets the last try: three requests at most.
+  await $.session.compact({ trigger: 'auto', messages: [M, M] })
+  expect(w.forks()).toBe(3)
 })
 
-test('the step and the compaction in one tick: one fork, the compaction after it', withHandoff(), async ($, on) => {
-  const w = world(on)
-  await begin($, w)
-  w.holdForks()
-  const stepping = step($, w, 368_000)
-  const compacting = $.session.compact({ trigger: 'auto', messages: [M, M] })
-  await stepping
-  await settle($)
-  expect(w.forks()).toBe(1)
-  w.release()
-  await compacting
-  await settle($)
-  expect(w.forks()).toBe(1)
-  expect(w.events.indexOf('compact:auto')).toBeGreaterThan(w.events.indexOf('fork-done'))
-})
-
-test('a fork past preNoteTimeoutSec is cut and counts as a failure (an Esc does not): two, and the gate gives up', withHandoff(), async ($, on) => {
+test('a fork past preNoteTimeoutSec is cut and counts as a failure: two, and the gate gives up', withHandoff(), async ($, on) => {
   const w = world(on)
   await begin($, w)
   w.holdForks()
@@ -645,7 +594,7 @@ test('a handoff note from an earlier turn does not cover a compaction between la
   await $.session.start(START)
   await $.turn.start({ text: 'save state', turnId: 't1' })
   await step($, w, 100_000, 't1')
-  w.handoff('20260102-030500-first.md')
+  await w.skillSaves($, '20260102-030500-first.md')
   await completeTurn($, 't1')
   await w.clock.advance(5 * MIN)
   await $.turn.start({ text: 'more work', turnId: 't2' })
@@ -688,16 +637,16 @@ test('steps do not start the handoff plugin\'s script, only a note does', withHa
   expect(w.asked).toEqual(['info', 'save'])
 })
 
-test('once a note covers the turn, further steps do not look for it again', withHandoff(), async ($, on) => {
+test('a note this session saved in the turn covers its further steps, without starting the script', withHandoff(), async ($, on) => {
   const w = world(on)
   await begin($, w)
   await $.turn.start({ text: 'save state', turnId: 't1' })
-  w.handoff('20260102-030500-mine.md')
+  await w.skillSaves($, '20260102-030500-mine.md')
   for (const t of [325_000, 330_000, 335_000]) {
     await step($, w, t, 't1')
     await w.clock.settle()
   }
-  expect(w.asked).toEqual(['info'])
+  expect(w.asked).toEqual([])
   expect(w.forks()).toBe(0)
 })
 
@@ -714,7 +663,7 @@ test('a finished note does not cover the turn', withHandoff(), async ($, on) => 
   const w = world(on)
   await begin($, w)
   await $.turn.start({ text: 'done', turnId: 't1' })
-  w.handoff('20260102-030500-old.md', { status: 'done' })
+  await w.skillSaves($, '20260102-030500-old.md', { status: 'done' })
   await step($, w, 330_000, 't1')
   await settle($)
   expect(w.forks()).toBe(1)

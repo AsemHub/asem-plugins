@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, RenderElement } from 'claude-code'
 
 import { crossedInto, frontMatterOf, headingOf, isOpenNote, isSkillNote, levelOf, wasLoaded } from '../hooks/logic'
-import { answerHandoff, FOLDER, INFO, LOADED_TEXT, noteText, withHandoff } from './fake-handoff'
+import { answerBash, answerHandoff, FOLDER, INFO, LOADED_TEXT, noteText, SAVE, withHandoff } from './fake-handoff'
 
 const T = { warnAt: 30, bandAt: 38, urgentAt: 50 }
 const HOME = '/home/t'
@@ -45,11 +45,9 @@ describe('logic', () => {
 
 const SUMMARY = { role: 'user' as const, text: 'summary', toolUses: [] }
 
-/** A file in the note folder; `text` is a note of the skill's unless given. */
-type NoteFile = { name: string; mtimeMs: number; text?: string }
 
 /** The world beneath the plugin: context %, the note folder, and a record of slash commands run. */
-function world(on: On, opts: { percent: number; files?: () => NoteFile[]; info?: () => object }) {
+function world(on: On, opts: { percent: number; info?: () => object }) {
   const clock = mock.clock(on)
   mock.store(on)
   mock.env(on, { HOME })
@@ -57,20 +55,32 @@ function world(on: On, opts: { percent: number; files?: () => NoteFile[]; info?:
   let percent = opts.percent
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: percent * 1000, window: 100_000, percent }, rateLimits: [] } }))
   on('session.root', () => ({ value: CWD }))
+  let busy = false
+  on('session.info', () => ({ value: { transcriptPath: '', state: { status: busy ? 'busy' : 'idle' } } as never }))
   on('session.cwd', () => ({ value: CWD }))
   const listed: string[] = []
   const asked = answerHandoff(on, { info: opts.info })
-  on('fs.read', ($, e) => {
-    const file = (opts.files?.() ?? []).find(f => `${FOLDER}/${f.name}` === e.path)
-    return file ? { value: file.text ?? noteText() } : { deny: `ENOENT ${e.path}` }
+  const files = new Map<string, { text: string; mtimeMs: number }>()
+  /** Reads of a note until one is held, and what a held one waits for. */
+  let readsLeft = Infinity
+  let held: Promise<void> | undefined
+  on('fs.read', async ($, e) => {
+    const file = files.get(e.path)
+    if (!file) return { deny: `ENOENT ${e.path}` }
+    if (--readsLeft === 0) await held
+    return { value: files.get(e.path)?.text ?? '' }
   })
+  /** This session's Claude runs a Bash command that prints the text. */
+  const runBash = answerBash(on)
   on('fs.list', ($, e) => {
     listed.push(e.path)
-    return { value: e.path === FOLDER ? (opts.files?.() ?? []).map(f => ({ name: f.name, mtimeMs: f.mtimeMs, size: 1, kind: 'file' as const, isLink: false })) : [] }
+    const found = [...files].filter(([path]) => path.startsWith(`${e.path}/`))
+    return { value: found.map(([path, f]) => ({ name: path.slice(e.path.length + 1), mtimeMs: f.mtimeMs, size: 1, kind: 'file' as const, isLink: false })) }
   })
   on('command.list', () => ({ value: [{ name: 'handoff:handoff', description: 'handoff', source: 'plugin' as const }] }))
   // After Esc, a plugin's command is refused until the person sends input.
   let stopped = false
+  const failing = new Set<string>()
   on('session.stop', ($, e) => {
     stopped = true
     return { isTurnRunning: e.isTurnRunning }
@@ -82,6 +92,7 @@ function world(on: On, opts: { percent: number; files?: () => NoteFile[]; info?:
   on('command.run', ($, e) => {
     if ((e.origin as { kind: string }).kind !== 'plugin') stopped = false
     else if (stopped) throw new Error(`HooksError: handoff-autopilot: $.command.run: the session was stopped and nobody has sent input since`)
+    if (failing.has(e.command)) throw new Error(`/${e.command} failed`)
     ran.push(e.args ? `${e.command} ${e.args}` : e.command)
     return { text: `ran ${e.command}` }
   })
@@ -104,9 +115,21 @@ function world(on: On, opts: { percent: number; files?: () => NoteFile[]; info?:
   })
   const injected: string[] = []
   on('classic.SessionStart', () => ({ additionalContext: [...injected] }))
-  /** The person typed something that counts as input. */
-  const typedInput = () => void (stopped = false)
-  return { clock, ran, injected, toasts, listed, asked, typedInput, setPercent: (p: number) => (percent = p) }
+  /** A note appears on disk: another session's, unless this one's skill printed its path. */
+  const put = (name: string, text = noteText()) => void files.set(`${FOLDER}/${name}`, { text, mtimeMs: clock.now() })
+  /** The handoff skill saves its note. */
+  const save = async ($: Engine, name: string, o: { text?: string; agentId?: string } = {}) => {
+    put(name, o.text)
+    await runBash($, `${FOLDER}/${name}\n`, { agentId: o.agentId })
+  }
+  /** Holds the nth read of a note from now on, until the returned function is called. */
+  const holdRead = (n: number) => {
+    let release: () => void = () => undefined
+    held = new Promise<void>(r => (release = r))
+    readsLeft = n
+    return () => release()
+  }
+  return { clock, ran, injected, toasts, listed, asked, failing, put, runBash, save, holdRead, isHeld: () => readsLeft <= 0, setPercent: (p: number) => (percent = p), setBusy: (b: boolean) => (busy = b) }
 }
 
 const completeTurn = ($: Engine) =>
@@ -137,8 +160,7 @@ test('below 38% a quiet row offers clear and exit (no snooze); past it the full 
 })
 
 test('Handoff & clear runs the skill, verifies the note on disk, then /clear and titles the fresh session', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
+  const w = world(on, { percent: 41 })
   await $.session.start(START)
   await completeTurn($)
 
@@ -148,7 +170,7 @@ test('Handoff & clear runs the skill, verifies the note on disk, then /clear and
   expect(w.ran).toEqual(['handoff:handoff'])
 
   // The skill's turn ends with the note written.
-  files = [{ name: '20260102-030405-demo-work.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-demo-work.md')
   await completeTurn($)
   await w.clock.advance(100)
   expect(w.ran).toEqual(['handoff:handoff', 'clear'])
@@ -173,19 +195,18 @@ test('a typed /exit past 30% with no note is held once, then allowed', withHando
   const w = world(on, { percent: 35 })
   await $.session.start(START)
   const first = await $.command.run({ command: 'exit', args: '', ...composer })
-  expect(first.text).toMatch(/no handoff note/)
+  expect(first.text).toMatch(/no open handoff note/)
   expect(w.ran).not.toContain('exit')
   await $.command.run({ command: 'exit', args: '', ...composer })
   expect(w.ran).toContain('exit')
 })
 
 test('if the note was not loaded after /clear, Claude is told where it is, as background', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
+  const w = world(on, { percent: 41 })
   await $.session.start(START)
   await $.command.run({ command: 'handoff-clear', args: '', ...composer })
   await w.clock.advance(100)
-  files = [{ name: '20260102-030405-lost.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-lost.md')
   await completeTurn($)
   await w.clock.advance(100)
   expect(w.ran).toContain('clear')
@@ -225,7 +246,7 @@ test("the band stacks above another plugin's band instead of hiding it", withHan
   expect(await ui.find({ key: 'below-row' })).toBeDefined()
 })
 
-test('an idle session does not wait forever: the run ends at the note deadline and says where it looked', withHandoff(), async ($, on) => {
+test('an idle session does not wait forever: the run ends at the note deadline', withHandoff(), async ($, on) => {
   const w = world(on, { percent: 41 })
   await $.session.start(START)
   await $.command.run({ command: 'handoff-clear', args: '', ...composer })
@@ -236,9 +257,9 @@ test('an idle session does not wait forever: the run ends at the note deadline a
   await waiting.unmount()
   // No further turn. Before the deadline it still waits; past it, the run ends.
   await w.clock.advance(4 * 60_000)
-  expect(w.toasts.some(t => t.includes('no new note'))).toBe(false)
+  expect(w.toasts.some(t => t.includes('no note in time'))).toBe(false)
   await w.clock.advance(60_000 + 100)
-  expect(w.toasts.at(-1)).toContain(FOLDER)
+  expect(w.toasts.at(-1)).toContain('no note in time')
   const after = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await after.find({ key: 'cancel' })).toBeUndefined()
   expect(await after.find({ key: 'clear' })).toBeDefined()
@@ -258,18 +279,6 @@ test('the deadline does not end a run while a turn is still going', withHandoff(
   expect(await ui.find({ key: 'cancel' })).toBeDefined()
 })
 
-test('a note that lands after the turn is still used at the deadline when the session is idle', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
-  await $.session.start(START)
-  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  await w.clock.advance(100)
-  await completeTurn($)
-  files = [{ name: '20260102-030405-late.md', mtimeMs: w.clock.now() }]
-  await w.clock.advance(5 * 60_000 + 200)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-})
-
 test('a turn.start with no main turn.complete cannot hold the run past the ceiling', withHandoff(), async ($, on) => {
   const w = world(on, { percent: 41 })
   await $.session.start(START)
@@ -277,35 +286,21 @@ test('a turn.start with no main turn.complete cannot hold the run past the ceili
   await w.clock.advance(100)
   await completeTurn($)
   await $.turn.start({ text: '', turnId: 'sub' })
-  await w.clock.advance(5 * 60_000 + 10 * 60_000 + 31_000)
+  await w.clock.advance(5 * 60_000 + 60 * 60_000 + 31_000)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await ui.find({ key: 'cancel' })).toBeUndefined()
   expect(w.ran).toEqual(['handoff:handoff'])
 })
 
-test('a run reloaded before any deadline gets one and finishes from the note on disk', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
-  await $.session.start(START)
-  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  await w.clock.advance(100)
-  files = [{ name: '20260102-030405-stuck.md', mtimeMs: w.clock.now() }]
-  // A reload: session.start runs again with the run still in $.state and no deadline set.
-  await $.session.start(START)
-  await w.clock.advance(15 * 60_000 + 200)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-})
-
 test('the quiet row runs the same handoff -> verify -> /clear at 5% context', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 5, files: () => files })
+  const w = world(on, { percent: 5 })
   await $.session.start(START)
   await completeTurn($)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   await ui.press({ key: 'clear' })
   await w.clock.advance(100)
   expect(w.ran).toEqual(['handoff:handoff'])
-  files = [{ name: '20260102-030405-early.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-early.md')
   await completeTurn($)
   await w.clock.advance(100)
   expect(w.ran).toEqual(['handoff:handoff', 'clear'])
@@ -317,109 +312,6 @@ test('alwaysOffer off: nothing below 38%', withHandoff({ alwaysOffer: false }), 
   await completeTurn($)
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect(await ui.find({ key: 'clear' })).toBeUndefined()
-})
-
-// After Esc, Claude Code runs no command a plugin queues until the person sends input; a button press is none.
-const typed = { text: 'go on', wait: false, origin: { kind: 'composer' as const } }
-
-test('Handoff & clear pressed after Esc waits for the next message, says so, then runs the skill and clears', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
-  await $.session.start(START)
-  await completeTurn($)
-  await $.session.stop({ isTurnRunning: false, source: 'user', via: 'terminal' })
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  await ui.press({ key: 'clear' })
-  await w.clock.advance(100)
-  // Refused, but the run is kept, not ended.
-  expect(w.ran).toEqual([])
-  expect(w.toasts.at(-1)).toContain('runs with your next message')
-  await ui.unmount()
-  const waiting = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  expect(await waiting.find({ text: /stopped after Esc/ })).toBeDefined()
-  expect(await waiting.find({ key: 'cancel' })).toBeDefined()
-  await waiting.unmount()
-  const report = await $.command.run({ command: 'handoff-autopilot', args: '', ...composer })
-  expect(report.text).toContain('"stage":"deferred"')
-  expect(report.text).toContain('"stopped":true')
-
-  // The person's next message lifts the Stop: the skill runs, the note is verified, /clear follows.
-  await $.prompt.submit(typed)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff'])
-  await completeTurn($)
-  files = [{ name: '20260102-030405-after-esc.md', mtimeMs: w.clock.now() }]
-  await completeTurn($)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-})
-
-test('after Esc, a typed /handoff-clear runs the stopped run at once', withHandoff(), async ($, on) => {
-  const w = world(on, { percent: 41 })
-  await $.session.start(START)
-  await completeTurn($)
-  await $.session.stop({ isTurnRunning: false })
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  await ui.press({ key: 'clear' })
-  await w.clock.advance(100)
-  expect(w.ran).toEqual([])
-  await ui.unmount()
-  w.typedInput()
-  const r = await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  expect(r.text).toContain('Resuming the stopped handoff run')
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff'])
-})
-
-test('a run stopped and left untouched ends after 10 min, nothing cleared, and a later message runs nothing', withHandoff(), async ($, on) => {
-  const w = world(on, { percent: 41 })
-  await $.session.start(START)
-  await completeTurn($)
-  await $.session.stop({ isTurnRunning: false })
-  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
-  await ui.press({ key: 'clear' })
-  await w.clock.advance(100)
-  await ui.unmount()
-  await w.clock.advance(10 * 60_000 + 1_000)
-  expect(w.toasts.at(-1)).toContain('nothing cleared')
-  await $.prompt.submit(typed)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual([])
-})
-
-test('a /clear refused after Esc at the finish waits for the next message, then clears', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
-  await $.session.start(START)
-  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff'])
-  // Esc lands as the skill's turn ends with its note on disk.
-  await $.session.stop({ isTurnRunning: true })
-  files = [{ name: '20260102-030405-finish.md', mtimeMs: w.clock.now() }]
-  await completeTurn($)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff'])
-  await $.prompt.submit(typed)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-})
-
-test('a /clear the person runs ends a run held back by Esc: the next message does not clear again', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
-  await $.session.start(START)
-  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  await w.clock.advance(100)
-  await $.session.stop({ isTurnRunning: true })
-  files = [{ name: '20260102-030405-held.md', mtimeMs: w.clock.now() }]
-  await completeTurn($)
-  await w.clock.advance(100)
-  await $.command.run({ command: 'clear', args: '', ...composer })
-  await $.session.end({ reason: 'clear', sessionId: 'sid', resume: { id: 'sid' } })
-  await $.prompt.submit(typed)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
 })
 
 test('a snooze does not outlive a /clear', withHandoff(), async ($, on) => {
@@ -448,13 +340,12 @@ test('two presses at once start one run', withHandoff(), async ($, on) => {
 })
 
 test('a trace that cannot be stored does not break the run', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
   on('store.set', { key: 'trace' }, () => ({ deny: 'store is full' }))
-  const w = world(on, { percent: 41, files: () => files })
+  const w = world(on, { percent: 41 })
   await $.session.start(START)
   await $.command.run({ command: 'handoff-clear', args: '', ...composer })
   await w.clock.advance(100)
-  files = [{ name: '20260102-030405-quiet.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-quiet.md')
   await completeTurn($)
   await w.clock.advance(100)
   expect(w.ran).toEqual(['handoff:handoff', 'clear'])
@@ -498,49 +389,12 @@ test('without the handoff plugin a run says so and clears nothing', async ($, on
   expect(report.text).toContain('notes: none can be written')
 })
 
-for (const [name, text] of [
-  ['an automatic note', noteText({ writtenBy: 'auto' })],
-  ['a finished note', noteText({ status: 'done' })],
-  ['a file without front matter', '# Just a file\n'],
-] as const) {
-  test(`${name} that lands during a run is not taken; the skill\'s open note is, even when it is older`, withHandoff(), async ($, on) => {
-    let files: NoteFile[] = []
-    const w = world(on, { percent: 41, files: () => files })
-    await $.session.start(START)
-    await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-    await w.clock.advance(5_000)
-    files = [{ name: '20260102-030409-other.md', mtimeMs: w.clock.now(), text }]
-    await completeTurn($)
-    await w.clock.advance(100)
-    expect(w.ran).toEqual(['handoff:handoff'])
-    files = [...files, { name: '20260102-030408-mine.md', mtimeMs: w.clock.now() - 1_000 }]
-    await completeTurn($)
-    await w.clock.advance(100)
-    expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-  })
-}
-
-test('a note folder that appears during the run is searched too', withHandoff(), async ($, on) => {
-  let folders = ['/elsewhere']
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files, info: () => ({ ...INFO, folders }) })
-  await $.session.start(START)
-  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
-  await w.clock.advance(100)
-  folders = [FOLDER, '/elsewhere']
-  files = [{ name: '20260102-030405-new.md', mtimeMs: w.clock.now() }]
-  await completeTurn($)
-  await w.clock.advance(100)
-  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
-})
-
 test('where the hook after /clear is skipped, the record does not reach a later /clear', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
+  const w = world(on, { percent: 41 })
   await $.session.start(START)
   await $.command.run({ command: 'handoff-clear', args: '', ...composer })
   await w.clock.advance(100)
-  files = [{ name: '20260102-030405-first.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-first.md')
   await completeTurn($)
   await w.clock.advance(100)
   expect(w.ran).toEqual(['handoff:handoff', 'clear'])
@@ -554,12 +408,11 @@ test('where the hook after /clear is skipped, the record does not reach a later 
 })
 
 test('/handoff-exit names the session after the note, then leaves', withHandoff(), async ($, on) => {
-  let files: NoteFile[] = []
-  const w = world(on, { percent: 41, files: () => files })
+  const w = world(on, { percent: 41 })
   await $.session.start(START)
   await $.command.run({ command: 'handoff-exit', args: '', ...composer })
   await w.clock.advance(100)
-  files = [{ name: '20260102-030405-leave.md', mtimeMs: w.clock.now() }]
+  await w.save($, '20260102-030405-leave.md')
   await completeTurn($)
   await w.clock.advance(200)
   expect(w.ran).toEqual(['handoff:handoff', 'rename Demo work', 'exit'])
@@ -571,3 +424,391 @@ test('turns do not start the handoff plugin\'s script', withHandoff(), async ($,
   for (let i = 0; i < 5; i++) await completeTurn($)
   expect(w.asked).toEqual([])
 })
+
+/** A /handoff-clear or /handoff-exit whose skill has run and saved its note; the turn has not ended yet. */
+async function savedRun($: Engine, w: ReturnType<typeof world>, command = 'handoff-clear') {
+  await $.session.start(START)
+  await completeTurn($)
+  await $.command.run({ command, args: '', ...composer })
+  await w.clock.advance(100)
+  await $.turn.start({ text: 'skill', turnId: 't' })
+  await w.save($, NAME)
+  expect(w.ran).toEqual(['handoff:handoff'])
+}
+const NAME = '20260102-030405-mine.md'
+const clearedOrLeft = (w: { ran: string[] }) => w.ran.filter(c => c === 'clear' || c === 'exit')
+async function press($: Engine, key: string) {
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key })
+  await ui.unmount()
+}
+const isRunning = async ($: Engine) => {
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const cancel = await ui.find({ key: 'cancel' })
+  await ui.unmount()
+  return cancel !== undefined
+}
+
+// Whatever lands while a note is being read, at the turn's end or right before the command, ends the run.
+const INTERRUPTIONS: Record<string, ($: Engine, w: ReturnType<typeof world>) => Promise<unknown>> = {
+  Cancel: $ => press($, 'cancel'),
+  Esc: $ => $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' }),
+  "the person's own /clear": $ => $.session.end({ reason: 'clear', sessionId: 'sid', resume: { id: 'sid' } }),
+  'a new turn': $ => $.turn.start({ text: 'one more thing', turnId: 't2' }),
+  'a reload': $ => $.session.start(START),
+  'the note marked as finished': async ($, w) => w.put(NAME, noteText({ status: 'done' })),
+}
+for (const [what, interrupt] of Object.entries(INTERRUPTIONS)) {
+  for (const command of ['handoff-clear', 'handoff-exit']) {
+    // The note is read at the turn's end, and again before /clear, or before /rename and /exit.
+    for (const read of command === 'handoff-clear' ? [1, 2] : [1, 2, 3]) {
+      test(`${what} during read ${read} of the note: /${command} neither clears nor leaves`, withHandoff(), async ($, on) => {
+        const w = world(on, { percent: 41 })
+        await savedRun($, w, command)
+        const release = w.holdRead(read)
+        const ended = completeTurn($)
+        await w.clock.advance(200)
+        expect(w.isHeld()).toBe(true)
+        await interrupt($, w)
+        release()
+        await ended
+        await w.clock.advance(200)
+        expect(clearedOrLeft(w)).toEqual([])
+        // Nor does it later, with the next message or after any wait.
+        await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' as const } })
+        await completeTurn($)
+        await w.clock.advance(30 * 60_000)
+        expect(clearedOrLeft(w)).toEqual([])
+        expect(await isRunning($)).toBe(false)
+      })
+    }
+  }
+}
+
+test("another session's note is not this run's, however new it is", withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  w.put('20260102-030405-theirs.md')
+  await completeTurn($)
+  await w.clock.advance(20 * 60_000)
+  expect(w.ran).toEqual(['handoff:handoff'])
+  expect(w.toasts.at(-1)).toContain('Nothing was cleared')
+})
+
+for (const [name, command, stdout, isError] of [
+  ['a listing of the note folder', `ls ${FOLDER}/*.md`, `${FOLDER}/20260102-030405-theirs.md\n`, false],
+  ['a save that failed', SAVE, `${FOLDER}/20260102-030405-theirs.md\n`, true],
+  ['a save that printed two paths', `${SAVE}\nls ${FOLDER}/*.md`, `${FOLDER}/20260102-030405-mine.md\n${FOLDER}/20260102-030405-theirs.md\n`, false],
+] as const) {
+  test(`${name} does not name this run's note`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await $.session.start(START)
+    await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+    await w.clock.advance(100)
+    w.put('20260102-030405-mine.md')
+    w.put('20260102-030405-theirs.md')
+    await w.runBash($, stdout, { command, isError })
+    await completeTurn($)
+    await w.clock.advance(100)
+    expect(w.ran).toEqual(['handoff:handoff'])
+  })
+}
+
+test('a save that began before the press is not the run\'s own', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  w.put(NAME)
+  await w.runBash($, `${FOLDER}/${NAME}\n`, {
+    during: () => $.command.run({ command: 'handoff-clear', args: '', ...composer }),
+  })
+  await w.clock.advance(100)
+  await completeTurn($)
+  await w.clock.advance(100)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+test('a note saved before the run is not taken', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await w.save($, '20260102-030405-before.md')
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  await completeTurn($)
+  await w.clock.advance(100)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+for (const [name, text] of [
+  ['an automatic note', noteText({ writtenBy: 'auto' })],
+  ['a finished note', noteText({ status: 'done' })],
+  ['a file without front matter', '# Just a file\n'],
+] as const) {
+  test(`${name} is not taken, even when this session saved it`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await $.session.start(START)
+    await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+    await w.clock.advance(100)
+    await w.save($, NAME, { text })
+    await completeTurn($)
+    await w.clock.advance(100)
+    expect(w.ran).toEqual(['handoff:handoff'])
+  })
+}
+
+test('a skill that runs as a subagent saves this run\'s note too', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  await w.save($, NAME, { agentId: 'fork' })
+  await completeTurn($)
+  await w.clock.advance(100)
+  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
+})
+
+test('two turn ends at once clear once', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  await Promise.all([completeTurn($), completeTurn($)])
+  await w.clock.advance(6 * 60_000)
+  expect(clearedOrLeft(w)).toEqual(['clear'])
+})
+
+test('Cancel right after the press: the skill does not run', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await completeTurn($)
+  await press($, 'clear')
+  await press($, 'cancel')
+  await w.clock.advance(60_000)
+  expect(w.ran).toEqual([])
+  expect(w.toasts.at(-1)).toContain('Nothing was cleared')
+})
+
+test('pressed during a turn, the skill waits for its end; Cancel before that means it never runs', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.turn.start({ text: 'long work', turnId: 't' })
+  await press($, 'clear')
+  // Longer than the wait for a note: the turn is still going.
+  await w.clock.advance(16 * 60_000)
+  expect(w.ran).toEqual([])
+  expect(await isRunning($)).toBe(true)
+  await press($, 'cancel')
+  await completeTurn($)
+  await w.clock.advance(60_000)
+  expect(w.ran).toEqual([])
+  await press($, 'clear')
+  await w.clock.advance(100)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+test('/clear is handed over only when the session is idle, so Cancel works until then', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  w.setBusy(true)
+  await completeTurn($)
+  await w.clock.advance(1_000)
+  expect(clearedOrLeft(w)).toEqual([])
+  await press($, 'cancel')
+  w.setBusy(false)
+  await w.clock.advance(60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+})
+
+test('a new turn that begins at the check and ends while the session is still busy stops the run', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  w.setBusy(true)
+  const release = w.holdRead(1)
+  const ended = completeTurn($)
+  await w.clock.advance(100)
+  await $.turn.start({ text: 'one more thing', turnId: 't2' })
+  release()
+  await ended
+  await w.clock.advance(100)
+  await completeTurn($)
+  await w.clock.advance(60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+})
+
+test('a session that stays busy, for example with a background agent, is not cleared: the run ends and says where the note is', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  w.setBusy(true)
+  await completeTurn($)
+  await w.clock.advance(6 * 60_000)
+  expect(await isRunning($)).toBe(false)
+  expect(w.toasts.at(-1)).toContain(`${FOLDER}/${NAME}`)
+  w.setBusy(false)
+  await w.clock.advance(60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+})
+
+test('a turn that begins and ends while the run waits to clear stops it', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  w.setBusy(true)
+  await completeTurn($)
+  await w.clock.advance(100)
+  await $.turn.start({ text: 'one more thing', turnId: 't2' })
+  await completeTurn($)
+  w.setBusy(false)
+  await w.clock.advance(60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+  expect(w.toasts.at(-1)).toContain('a new turn began first')
+})
+
+test('Esc ends a run that still waits for the note', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  await $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' })
+  expect(await isRunning($)).toBe(false)
+})
+
+for (const [read, isDone] of [[1, false], [2, true]] as const) {
+  test(`what is left of a run cancelled during read ${read} does not touch the next one`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await savedRun($, w)
+    const release = w.holdRead(read)
+    const ended = completeTurn($)
+    await w.clock.advance(100)
+    expect(w.isHeld()).toBe(true)
+    if (isDone) w.put(NAME, noteText({ status: 'done' }))
+    await press($, 'cancel')
+    await press($, 'clear')
+    release()
+    await ended
+    await w.clock.advance(1_000)
+    // The second run is on, and waits for a note of its own.
+    expect(await isRunning($)).toBe(true)
+    expect(w.ran).toEqual(['handoff:handoff', 'handoff:handoff'])
+  })
+}
+
+test('Cancel during the pre-command wait of a second run does not let the first one through', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await completeTurn($)
+  await press($, 'clear')
+  await press($, 'cancel')
+  await press($, 'clear')
+  await w.clock.advance(1_000)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+test('an interrupted turn ends the run', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't', reason: 'aborted' })
+  await w.clock.advance(20 * 60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+  expect(await isRunning($)).toBe(false)
+  expect(w.toasts.at(-1)).toContain(`${FOLDER}/${NAME}`)
+})
+
+for (const [command, fails] of [['handoff-clear', 'clear'], ['handoff-exit', 'exit']] as const) {
+  test(`when /${fails} fails, the run ends and says where the note is`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await savedRun($, w, command)
+    w.failing.add(fails)
+    await completeTurn($)
+    await w.clock.advance(300)
+    expect(await isRunning($)).toBe(false)
+    expect(w.toasts.at(-1)).toContain(`${FOLDER}/${NAME}`)
+    expect(w.toasts.at(-1)).toContain(`/${fails}`)
+    // It is not tried again, and a later /clear of the person's own is not taken for this one.
+    w.failing.clear()
+    await completeTurn($)
+    await w.clock.advance(20 * 60_000)
+    expect(clearedOrLeft(w)).toEqual([])
+    expect((await $.classic.SessionStart({ source: 'clear' })).sessionTitle).toBeUndefined()
+  })
+}
+
+test('a failed /rename does not stop /handoff-exit', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w, 'handoff-exit')
+  w.failing.add('rename')
+  await completeTurn($)
+  await w.clock.advance(300)
+  expect(w.ran).toEqual(['handoff:handoff', 'exit'])
+})
+
+test('when the skill cannot run, the run ends', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  w.failing.add('handoff:handoff')
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  expect(await isRunning($)).toBe(false)
+  expect(w.toasts.at(-1)).toContain('Nothing was cleared')
+})
+
+test('pressed after Esc, the run ends at once and says to type the command', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await completeTurn($)
+  await $.session.stop({ isTurnRunning: false, source: 'user', via: 'terminal' })
+  await press($, 'clear')
+  await w.clock.advance(100)
+  expect(await isRunning($)).toBe(false)
+  expect(w.toasts.at(-1)).toContain('type /handoff-clear')
+  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' as const } })
+  await completeTurn($)
+  await w.clock.advance(60_000)
+  expect(w.ran).toEqual([])
+  // Typed, it runs.
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+test('a run has a deadline from the start, also when reading the context fails', withHandoff(), async ($, on) => {
+  let isBroken = false
+  on('session.usage', {}, ($, e, next) => {
+    if (isBroken) throw new Error('no usage')
+    return next(e)
+  })
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  isBroken = true
+  await completeTurn($).catch(() => undefined)
+  await w.clock.advance(200)
+  expect(w.ran).toEqual(['handoff:handoff', 'clear'])
+})
+
+test('a run whose skill never reports a turn ends by itself', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(60 * 60_000)
+  expect(await isRunning($)).toBe(false)
+  expect(w.ran).toEqual(['handoff:handoff'])
+})
+
+for (const [name, prepare, isHeld] of [
+  ['the session\'s own open note lets it go', ($: Engine, w: ReturnType<typeof world>) => w.save($, NAME), false],
+  ['its own note, finished since, holds it', async ($: Engine, w: ReturnType<typeof world>) => {
+    await w.save($, NAME)
+    w.put(NAME, noteText({ status: 'done' }))
+  }, true],
+  ["another session's note holds it", async ($: Engine, w: ReturnType<typeof world>) => w.put('20260102-030405-theirs.md'), true],
+  ['a note from before a /clear holds it', async ($: Engine, w: ReturnType<typeof world>) => {
+    await w.save($, NAME)
+    await $.session.end({ reason: 'clear', sessionId: 'sid', resume: { id: 'sid' } })
+  }, true],
+] as const) {
+  test(`/exit past the warning level: ${name}`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await $.session.start(START)
+    await completeTurn($)
+    await prepare($, w)
+    await $.command.run({ command: 'exit', args: '', ...composer })
+    expect(w.ran.includes('exit')).toBe(!isHeld)
+  })
+}

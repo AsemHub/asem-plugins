@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, PluginOptions, Register, RenderElement, SessionCompacted, Timer } from 'claude-code'
 
-import type { HandoffAfter, HandoffFlow, HandoffNote, IdleState, PreCompactState, PreNoteKind } from '../types'
+import type { HandoffAfter, HandoffFlow, IdleState, PreCompactState, PreNoteKind } from '../types'
 import {
   clockText,
   compactPointOf,
@@ -26,12 +26,13 @@ import {
   preNoteSkip,
   noteBodyOf,
   pushStep,
+  savedNotePath,
   statusText,
   traceId,
   traceRowsFor,
   wasLoaded,
 } from './logic'
-import type { CompactPoint, ForkKind, FrontMatter, Gauge, IdleSetting, IdleSkip, Measure, PointRead, PointThresholds, PreNoteSkip, StepSample, Thresholds } from './logic'
+import type { CompactPoint, ForkKind, Gauge, IdleSetting, IdleSkip, Measure, PointRead, PointThresholds, PreNoteSkip, StepSample, Thresholds } from './logic'
 
 type Engine = EngineInterface
 /** What the `handoff` plugin answers. Its CONTRACT.md explains the fields; its folder and name rules stay there. */
@@ -43,6 +44,7 @@ const CONTRACT = 1
 const gaugeAtom = atom({ plugin: 'handoff-autopilot', key: 'gauge' } as const, null)
 const snoozeAtom = atom({ plugin: 'handoff-autopilot', key: 'snoozedBelow' } as const, 0)
 const flowAtom = atom({ plugin: 'handoff-autopilot', key: 'flow' } as const, null)
+const savedAtom = atom({ plugin: 'handoff-autopilot', key: 'saved' } as const, null)
 const idleAtom = atom({ plugin: 'handoff-autopilot', key: 'idle' } as const, null)
 const preCompactAtom = atom({ plugin: 'handoff-autopilot', key: 'preCompact' } as const, null)
 
@@ -50,26 +52,15 @@ const preCompactAtom = atom({ plugin: 'handoff-autopilot', key: 'preCompact' } a
 const MAX_WAIT_TURNS = 3
 /** How often a run past its note deadline looks again while a turn is still going. */
 const DEADLINE_RECHECK_MS = 30_000
-/**
- * Past the deadline by this many note waits, the run ends even with a turn "running": a main turn
- * that never reports its end (a crash, an abort that went unreported) must not hold it forever.
- */
-const DEADLINE_CEILING_WAITS = 2
-/** Typed commands that do not resume a stopped run: ours decide for themselves, and a /clear, /exit or /compact the person chose comes first. */
-const NO_RESUME = new Set(['handoff-clear', 'handoff-exit', 'handoff-autopilot', 'clear', 'exit', 'compact'])
+/** A turn may hold a run this long past its deadline: one that never reports its end must not hold it forever. */
+const TURN_CEILING_MS = 60 * 60_000
 const EXIT_REARM_MS = 60_000
-/** A run held back by Esc and left untouched this long ends, nothing cleared. */
-const DEFER_MAX_MS = 10 * 60_000
 /** What the compaction hook keeps of its own time budget when it waits on a fork another hook started. */
 const BUDGET_MARGIN_MS = 3_000
-/** Claude Code's refusals after Esc: of a new command, and of one already queued when Esc came. */
-const STOPPED_ERROR = /stopped and nobody has sent input|removed from the queue before it ran/
-/** File mtimes and the clock can disagree by a little on some filesystems. */
-const MTIME_SLACK_MS = 2_000
 /** Trace rows kept. Every session shares them (each row carries its `sid`), so there is room for several. */
 const TRACE_KEEP = 400
 
-type PendingClear = { id: string; note: HandoffNote; loadedText: string; hasRun: boolean }
+type PendingClear = { id: string; path: string; title: string; loadedText: string }
 
 type Config = Thresholds &
   PointThresholds & {
@@ -120,16 +111,13 @@ let idleFireAt: number | null = null
 /** Redraws the countdown once a minute, only while a note is armed. */
 let idleTicker: Timer | null = null
 let lastIdleSkip: IdleSkip | undefined
-/** The note deadline of the run in progress; module state, so session.start re-arms it after a reload. */
+/** Makes each run's id its own, also within one millisecond. */
+let runCount = 0
+/** The deadline of the run in progress. */
 let noteTimer: Timer | null = null
-/**
- * Set by Esc before any await, cleared by the person's own input: until then Claude Code refuses
- * every command a plugin queues. The plugin API has no way to ask for this state, so it is kept here.
- */
-let stopped = false
-/** A main turn is running: the run's deadline waits for that turn's end instead. */
+/** A main turn is running: nothing is cleared, and a run's deadline waits for the turn's end. */
 let turnRunning = false
-/** When the last main turn began: a note written since then covers it. */
+/** When the last main turn began: a note saved since then covers it. */
 let mainTurnStartedAt: number | undefined
 type PointReading = CompactPoint & { model?: string; ms: number; readAt: number; why: PointRead; provisional: boolean }
 /** The auto-compact point as last read; undefined until read. */
@@ -147,8 +135,6 @@ type PreNoteOutcome = 'written' | 'failed' | PreNoteSkip
 let preNoteRun: Promise<PreNoteOutcome> | null = null
 /** The last gate skip traced, `<epoch>:<why>`, so a skip is traced once per approach, not every step. */
 let lastPreSkip: string | undefined
-/** `<epoch>:<turnStartedAt>` of the last already-handed-off check that found a note: no search every step. */
-let handedOffFor: string | undefined
 /** The approach in which the handoff plugin gave no usable answer: the early triggers do not ask again. */
 let noHandoffIn: number | undefined
 /** The /clear this plugin queued, until the new conversation has it. The module lives on through a /clear. */
@@ -202,124 +188,135 @@ async function askHandoff($: Engine): Promise<{ info: HandoffInfo } | { why: str
   }
 }
 
-/** The newest note file written since `since` whose front matter is accepted. */
-async function findNote($: Engine, folders: readonly string[], since: number, accept: (f: FrontMatter) => boolean): Promise<HandoffNote | undefined> {
-  const files: { name: string; path: string; mtimeMs: number }[] = []
-  for (const folder of folders) {
-    for (const f of await $.fs.list(folder).catch(() => [])) {
-      if (f.kind === 'file' && f.name.endsWith('.md') && f.mtimeMs >= since - MTIME_SLACK_MS) files.push({ name: f.name, path: `${folder}/${f.name}`, mtimeMs: f.mtimeMs })
-    }
-  }
-  for (const { name, path } of files.sort((a, b) => b.mtimeMs - a.mtimeMs)) {
-    const text = await $.fs.read(path).catch(() => '')
-    if (accept(frontMatterOf(text))) return { path, title: headingOf(text) ?? name.replace(/\.md$/, '') }
-  }
-  return undefined
+// ---- the notes this session saved, seen as the skill's Bash call or saved by this plugin
+
+const readNote = ($: Engine, path: string): Promise<string> => $.fs.read(path).catch(() => '')
+
+/** Does an open note that this session saved since `since` cover the work? Another session's does not. */
+async function hasOwnNote($: Engine, since: number): Promise<boolean> {
+  const saved = await read($, savedAtom)
+  return saved !== null && saved.at >= since && isOpenNote(frontMatterOf(await readNote($, saved.path)))
 }
 
-/** The skill's own open note since the run started. The folders are asked anew: `.handoffs` may have been created since. */
-async function findRunNote($: Engine, flow: HandoffFlow): Promise<{ note?: HandoffNote; searched: string }> {
-  const asked = await askHandoff($)
-  if ('why' in asked) return { searched: `(${asked.why})` }
-  const { folders } = asked.info
-  return { note: await findNote($, folders, flow.startedAt, isSkillNote), searched: folders.join(', ') }
+async function rememberNote($: Engine, path: string) {
+  const at = await $.clock.now()
+  await update($, savedAtom, () => ({ path, at }))
 }
 
-// ---- the run: start -> note found -> /clear, or /rename + /exit
+// ---- the run: the skill saves a note -> the note is checked -> /clear, or /rename + /exit.
+// The run in `flowAtom` is the only permission to clear or leave. Cancel, Esc, a new turn, a reload and
+// the person's own /clear all take it away, and it is checked again right before each command.
 
 function cancelNoteDeadline() {
   noteTimer?.cancel()
   noteTimer = null
 }
 
-async function endFlow($: Engine, id: string, stage: string, ok: boolean, why: string) {
+async function armNoteDeadline($: Engine, flow: HandoffFlow) {
   cancelNoteDeadline()
-  await update($, flowAtom, () => null)
-  await trace($, id, stage, ok, { why })
-  $.ui.toast(`handoff-autopilot: ${why}`, { timeoutMs: ok ? 4_000 : 8_000 })
+  const wait = Math.max(0, flow.deadlineAt - (await $.clock.now()))
+  noteTimer = $.clock.after(wait, () => void noteDeadline($, flow.id))
+}
+
+/** Changes the run and answers it, but only while it is still this one and in this phase. */
+async function changeFlow($: Engine, id: string, phase: HandoffFlow['phase'], change: Partial<HandoffFlow>): Promise<HandoffFlow | undefined> {
+  const changed: { flow?: HandoffFlow } = {}
+  await update($, flowAtom, cur => {
+    changed.flow = cur?.id === id && cur.phase === phase ? { ...cur, ...change } : undefined
+    return changed.flow ?? cur
+  })
+  return changed.flow
+}
+
+/** Ends the run, if it is still this one, and says why and where its note is. */
+async function endFlow($: Engine, id: string, stage: string, why: string) {
+  const ended: { flow?: HandoffFlow } = {}
+  await update($, flowAtom, cur => {
+    ended.flow = cur?.id === id ? cur : undefined
+    return ended.flow ? null : cur
+  })
+  if (!ended.flow) return
+  const { after, path } = ended.flow
+  cancelNoteDeadline()
+  pendingClear = null
+  await trace($, id, stage, stage === 'cancel', { why, path })
+  $.ui.toast(`handoff-autopilot: ${why}. Nothing was cleared.${path === undefined ? '' : ` The note is saved at ${path}; type /${after} yourself to go on.`}`, { timeoutMs: 8_000 })
   await refreshStatus($)
 }
 
-type RunResult = 'ok' | 'stopped' | 'failed'
+/** Ends whatever run there is. */
+async function endAnyFlow($: Engine, stage: string, why: string) {
+  const flow = await read($, flowAtom)
+  if (flow) await endFlow($, flow.id, stage, why)
+}
+
+/** The title of a note the skill wrote and nobody finished since; undefined when it is not one. */
+async function skillNoteTitle($: Engine, path: string): Promise<string | undefined> {
+  const text = await readNote($, path)
+  return isSkillNote(frontMatterOf(text)) ? (headingOf(text) ?? path.replace(/^.*[\\/]|\.md$/g, '')) : undefined
+}
+
+/** Can Claude Code run a command at once? Not during a turn, a background agent or an open dialog. */
+async function isIdle($: Engine): Promise<boolean> {
+  if (turnRunning) return false
+  const info = await $.session.info().catch(() => undefined)
+  return (info?.state?.status ?? 'idle') === 'idle'
+}
+
+/** The last check before a command that ends the conversation or leaves it: the run is still on, its note still open, no turn running. */
+async function mayFinish($: Engine, flow: HandoffFlow): Promise<boolean> {
+  const title = flow.path === undefined ? undefined : await skillNoteTitle($, flow.path)
+  if (title === undefined) await endFlow($, flow.id, 'recheck', 'the note is no longer an open note')
+  // Reading took time: only what is true now counts, and nothing is awaited between this and the command.
+  const isOn = (await read($, flowAtom))?.id === flow.id
+  if (isOn && !turnRunning) return true
+  await endFlow($, flow.id, 'recheck', 'a new turn began first')
+  return false
+}
 
 /**
- * Runs a slash command outside the current dispatch (a hook the turn waits on may not). `stopped`:
- * Claude Code refused it after Esc, so it can run once the person sends input.
+ * Runs a slash command of the run, unless the run ended. Outside the current dispatch, because a hook the
+ * turn waits on may not. A command Claude Code has queued cannot be taken back, nor do a plugin's own
+ * hooks hear it, so it is handed over only when it can run at once. Until then *Cancel* works, and the deadline ends the run.
  */
-function runLater($: Engine, id: string, command: string, args?: string): Promise<RunResult> {
-  return new Promise<RunResult>(resolve => {
-    $.clock.after(50, () => {
-      $.command
-        .run(args === undefined ? { command } : { command, args })
-        .then(async () => {
-          await trace($, id, `ran:/${command}`, true, { args })
-          resolve('ok')
-        })
-        .catch(async (err: unknown) => {
-          const refused = STOPPED_ERROR.test(String(err)) || stopped
-          await trace($, id, `ran:/${command}`, false, { args, error: String(err), stopped: refused })
-          resolve(refused ? 'stopped' : 'failed')
-        })
-    })
+function runCommand($: Engine, id: string, command: string, args?: string): Promise<void> {
+  /** Answers whether to look again later. */
+  const attempt = async (): Promise<boolean> => {
+    const idle = await isIdle($)
+    const flow = await read($, flowAtom)
+    if (flow?.id !== id) return false
+    if (!idle) return true
+    const isLast = flow.phase === 'finishing'
+    if (isLast && !(await mayFinish($, flow))) return false
+    try {
+      await $.command.run(args === undefined ? { command } : { command, args })
+      await trace($, id, `ran:/${command}`, true, { args })
+    } catch (err) {
+      await trace($, id, `ran:/${command}`, false, { args, error: String(err) })
+      // A name for the session is a nicety: leave without it.
+      const why = isLast ? `/${command} could not run` : `/${command} could not run (after Esc, Claude Code lets no plugin run a command until you send something); type /handoff-${flow.after} to try again`
+      if (command !== 'rename') await endFlow($, id, 'run', why)
+    }
+    return false
+  }
+  return new Promise(resolve => {
+    const later = (ms: number) => void $.clock.after(ms, () => void attempt().then(again => (again ? later(500) : resolve()), () => resolve()))
+    later(50)
   })
 }
 
-/** Keep the run, say why it waits and on what, and end it if nobody comes back. */
-async function deferFlow($: Engine, flow: HandoffFlow, step: 'skill' | 'finish', command: string) {
-  const now = await $.clock.now()
-  const deferred: HandoffFlow = { ...flow, deferred: { step, command, since: now }, deadlineAt: now + DEFER_MAX_MS }
-  await update($, flowAtom, () => deferred)
-  await armNoteDeadline($, deferred)
-  await trace($, flow.id, 'deferred', true, { step, command, why: 'stopped by Esc: Claude Code runs no queued command until the person sends input' })
-  $.ui.status(`handoff: stopped · /${command} runs with your next message`)
-  $.ui.toast(
-    `handoff-autopilot: after Esc, Claude Code runs no queued command until you send input. /${command} runs with your next message, or type /handoff-${flow.after} to run it now.`,
-    { timeoutMs: 10_000 },
-  )
-}
-
-/** The person sent input: run the deferred step again (it is held back again if still refused). */
-async function resumeDeferred($: Engine, via: string) {
-  const flow = await read($, flowAtom)
-  if (!flow?.deferred) return
-  const { step, command, since } = flow.deferred
-  const now = await $.clock.now()
-  if (now - since > DEFER_MAX_MS) return endFlow($, flow.id, 'deferred-expired', false, `stopped and untouched for ${Math.round(DEFER_MAX_MS / 60_000)} min; handoff run ended, nothing cleared.`)
-  cancelNoteDeadline()
-  const resumed: HandoffFlow = { id: flow.id, after: flow.after, phase: flow.phase, startedAt: flow.startedAt, loadedText: flow.loadedText, turnsWaited: flow.turnsWaited, ...(flow.note ? { note: flow.note } : {}) }
-  await update($, flowAtom, () => resumed)
-  await trace($, flow.id, 'resume', true, { step, command, via, waitedMs: now - since })
-  if (step === 'finish' && resumed.note) return finish($, resumed, resumed.note)
-  $.ui.status('handoff: writing note…')
-  const ran = await runLater($, flow.id, command)
-  // The run may have ended meanwhile (Cancel, an aborted turn): never bring it back.
-  const cur = await read($, flowAtom)
-  if (cur?.id !== flow.id) return
-  if (ran === 'stopped') return deferFlow($, cur, step, command)
-  if (ran === 'failed') return endFlow($, flow.id, 'start', false, `could not run /${command}; nothing was cleared.`)
-}
-
-/** Input the person sent (typed, or from their phone or SDK host), as opposed to a plugin's or a task's. */
-const isPersonOrigin = (o: { kind: string } | undefined): boolean => o === undefined || o.kind === 'composer' || o.kind === 'bridge' || o.kind === 'sdk'
-
 async function startFlow($: Engine, after: HandoffAfter): Promise<string> {
-  const existing = await read($, flowAtom)
-  if (existing?.deferred) {
-    // Typed /handoff-clear (or a press once input came): the stopped run goes on now.
-    void resumeDeferred($, 'start')
-    return `Resuming the stopped handoff run: /${existing.deferred.command} runs now.`
-  }
-  if (existing) return 'A handoff run is already in progress.'
+  if (await read($, flowAtom)) return 'A handoff run is already in progress.'
   const asked = await askHandoff($)
   const now = await $.clock.now()
-  const id = traceId(now)
+  const id = `${traceId(now)}-${++runCount}`
   if ('why' in asked) {
     await trace($, id, 'start', false, { why: asked.why })
     return `No handoff, and nothing was cleared: ${asked.why}. /plugin shows whether it is installed and enabled.`
   }
-  const { command, loadedText, folders } = asked.info
+  const { command, loadedText } = asked.info
   const cmd = command.replace(/^\//, '')
-  const flow: HandoffFlow = { id, after, phase: 'writing', startedAt: now, loadedText, turnsWaited: 0 }
+  const flow: HandoffFlow = { id, after, phase: 'writing', loadedText, turnsWaited: 0, deadlineAt: now + 3 * cfg.noteWaitMs }
   // Two quick presses can both get here: only the first starts a run.
   let isMine = false
   await update($, flowAtom, cur => {
@@ -327,21 +324,11 @@ async function startFlow($: Engine, after: HandoffAfter): Promise<string> {
     return cur ?? flow
   })
   if (!isMine) return 'A handoff run is already in progress.'
-  await trace($, id, 'start', true, { after, cmd, folders })
+  await armNoteDeadline($, flow)
+  await trace($, id, 'start', true, { after, cmd })
   $.ui.status('handoff: writing note…')
-  void (async () => {
-    // A pre-compact fork already out finishes first: two notes are not written at once.
-    if (preNoteRun) {
-      $.ui.status('handoff: waiting for the pre-compact note…')
-      await trace($, id, 'start-wait', true, { why: 'pre-compact fork in flight' })
-      await preNoteRun
-      $.ui.status('handoff: writing note…')
-    }
-    const ran = await runLater($, id, cmd)
-    if (ran === 'failed') return endFlow($, id, 'start', false, `could not run /${cmd}; nothing was cleared.`)
-    const cur = await read($, flowAtom)
-    if (ran === 'stopped' && cur?.id === id) await deferFlow($, cur, 'skill', cmd)
-  })()
+  // A pre-compact fork already out finishes first: two notes are not written at once.
+  void Promise.resolve(preNoteRun).then(() => runCommand($, id, cmd))
   return `Writing the handoff note via /${cmd}; /${after} follows once the note is verified on disk.`
 }
 
@@ -350,92 +337,49 @@ async function pressStart($: Engine, after: HandoffAfter) {
   $.ui.toast(await startFlow($, after), { timeoutMs: 8_000 })
 }
 
-async function finish($: Engine, flow: HandoffFlow, note: HandoffNote) {
-  cancelNoteDeadline()
-  const finishing: HandoffFlow = { ...flow, phase: 'finishing', note }
-  await update($, flowAtom, () => finishing)
-  $.ui.status(`handoff: ${note.title} · saved · ${flow.after}…`)
-  if (flow.after === 'clear') {
-    const pending: PendingClear = { id: flow.id, note, loadedText: flow.loadedText, hasRun: false }
-    pendingClear = pending
-    await trace($, flow.id, 'clear-queued', true, { path: note.path })
-    const ran = await runLater($, flow.id, 'clear')
-    if (ran === 'ok') {
-      pending.hasRun = true
-      return
-    }
-    pendingClear = null
-    if (ran === 'stopped') return deferFlow($, finishing, 'finish', 'clear')
-    await endFlow($, flow.id, 'clear', false, `note saved at ${note.path}, but /clear failed; run it yourself.`)
-    return
-  }
-  // exit: name the session after the note, so it is easy to find with `claude --resume`, then leave.
-  const renamed = await runLater($, flow.id, 'rename', note.title)
-  if (renamed === 'stopped') return deferFlow($, finishing, 'finish', 'rename')
-  if (renamed === 'failed') {
-    $.ui.toast(`handoff-autopilot: the session could not be renamed to "${note.title}"; leaving anyway.`, { timeoutMs: 8_000 })
-  }
-  const exited = await runLater($, flow.id, 'exit')
-  if (exited === 'stopped') return deferFlow($, finishing, 'finish', 'exit')
-  if (exited === 'failed') await endFlow($, flow.id, 'exit', false, `note saved at ${note.path}, but /exit failed.`)
+/** The note is on disk: clear, or name the session after the note (easy to find with `claude --resume`) and leave. */
+async function finish($: Engine, id: string, title: string) {
+  const flow = await changeFlow($, id, 'writing', { phase: 'finishing', deadlineAt: (await $.clock.now()) + cfg.noteWaitMs })
+  if (flow?.path === undefined) return
+  // One that began before this change of phase did not see a run to end.
+  if (turnRunning) return endFlow($, id, 'new-turn', 'a new turn began first')
+  await armNoteDeadline($, flow)
+  $.ui.status(`handoff: ${title} · saved · ${flow.after}…`)
+  if (flow.after === 'exit') await runCommand($, id, 'rename', title)
+  else pendingClear = { id, path: flow.path, title, loadedText: flow.loadedText }
+  await runCommand($, id, flow.after)
 }
 
+/** A main turn ended: go on with the note the skill saved, or wait for another turn. */
 async function advanceFlow($: Engine, isAborted: boolean) {
   const flow = await read($, flowAtom)
-  // A deferred run waits for the person's input, not for turns.
-  if (!flow || flow.phase !== 'writing' || flow.deferred) return
-  if (isAborted) return endFlow($, flow.id, 'aborted', false, 'turn interrupted; handoff run cancelled, nothing cleared.')
-  const { note, searched } = await findRunNote($, flow)
-  if (!note) {
-    const waited = flow.turnsWaited + 1
-    await trace($, flow.id, 'await-note', waited < MAX_WAIT_TURNS, { waited, searched })
-    if (waited >= MAX_WAIT_TURNS) {
-      return endFlow($, flow.id, 'await-note', false, `no new note from the skill after ${waited} turns in ${searched}; nothing cleared.`)
-    }
-    // An idle session runs no further turn, so the wait gets a deadline too.
-    const waiting: HandoffFlow = { ...flow, turnsWaited: waited, deadlineAt: (await $.clock.now()) + cfg.noteWaitMs }
-    await update($, flowAtom, () => waiting)
-    await armNoteDeadline($, waiting)
+  if (flow?.phase !== 'writing') return
+  const { id, path } = flow
+  if (isAborted) return endFlow($, id, 'aborted', 'the turn was interrupted')
+  const title = path === undefined ? undefined : await skillNoteTitle($, path)
+  if (title !== undefined) {
+    await trace($, id, 'note-found', true, { path })
+    // Detached: /clear and /exit run once the session is idle, which it is not while this turn.complete hook waits.
+    void finish($, id, title)
     return
   }
-  await useNote($, flow, note)
+  const turnsWaited = flow.turnsWaited + 1
+  await trace($, id, 'await-note', turnsWaited < MAX_WAIT_TURNS, { waited: turnsWaited, path })
+  if (turnsWaited >= MAX_WAIT_TURNS) return endFlow($, id, 'await-note', `the skill saved no note in ${turnsWaited} turns`)
+  const waiting = await changeFlow($, id, 'writing', { turnsWaited, deadlineAt: (await $.clock.now()) + cfg.noteWaitMs })
+  if (waiting) await armNoteDeadline($, waiting)
 }
 
-async function armNoteDeadline($: Engine, flow: HandoffFlow) {
-  cancelNoteDeadline()
-  if (flow.deadlineAt === undefined) return
-  const wait = Math.max(0, flow.deadlineAt - (await $.clock.now()))
-  noteTimer = $.clock.after(wait, () => void noteDeadline($, flow.id))
-}
-
-/** The deadline passed: one last look, then the run ends. A running turn's end decides instead. */
+/** The deadline passed: the run ends, or waits on for the end of a running turn. */
 async function noteDeadline($: Engine, id: string) {
   noteTimer = null
   const flow = await read($, flowAtom)
-  if (flow?.id === id && flow.deferred) {
-    return endFlow($, id, 'deferred-expired', false, `stopped and no input for ${Math.round(DEFER_MAX_MS / 60_000)} min; handoff run ended, nothing cleared.`)
+  if (flow?.id !== id) return
+  if (flow.phase === 'writing' && turnRunning && (await $.clock.now()) - flow.deadlineAt < TURN_CEILING_MS) {
+    noteTimer = $.clock.after(DEADLINE_RECHECK_MS, () => void noteDeadline($, id))
+    return
   }
-  if (!flow || flow.id !== id || flow.phase !== 'writing') return
-  if (turnRunning) {
-    const over = (await $.clock.now()) - (flow.deadlineAt ?? 0)
-    if (over < DEADLINE_CEILING_WAITS * cfg.noteWaitMs) {
-      noteTimer = $.clock.after(DEADLINE_RECHECK_MS, () => void noteDeadline($, id))
-      return
-    }
-    // Never /clear under a turn that may still be going: end the run instead.
-    return endFlow($, id, 'note-deadline', false, `a turn has outlasted the note wait by ${Math.round(over / 60_000)} min; run ended, nothing cleared.`)
-  }
-  const { note, searched } = await findRunNote($, flow)
-  await trace($, id, 'note-deadline', note !== undefined, { searched, found: note?.path })
-  if (note) return useNote($, flow, note)
-  return endFlow($, id, 'note-deadline', false, `no new note from the skill in ${searched} after ${Math.round(cfg.noteWaitMs / 60_000)} min idle; nothing cleared.`)
-}
-
-async function useNote($: Engine, flow: HandoffFlow, note: HandoffNote) {
-  cancelNoteDeadline()
-  await trace($, flow.id, 'note-found', true, { path: note.path })
-  // Detached: /clear and /exit run once the session is idle, which it is not while this turn.complete hook waits.
-  void finish($, flow, note)
+  await endFlow($, id, 'note-deadline', flow.phase === 'writing' ? 'the skill saved no note in time' : `/${flow.after} did not run in time`)
 }
 
 async function snooze($: Engine, pct: number | null) {
@@ -492,7 +436,7 @@ async function statusReport($: Engine, args = ''): Promise<string> {
       ? `context: ${g?.percent ?? '?'}% of the window, ${m.pct}% of the compact point (${m.level}) · warn ${cfg.warnAtPctOfCompact}% · band ${cfg.bandAtPctOfCompact}% · urgent ${cfg.urgentAtPctOfCompact}% of the point`
       : `context: ${g?.percent ?? '?'}% (${m.level}) · warn ${cfg.warnAt}% · band ${cfg.bandAt}% · urgent ${cfg.urgentAt}% of the window (no known compact point)`,
     point,
-    `run: ${flow ? `${flow.id} ${flow.after} ${flow.phase}${flow.note ? ` ${flow.note.path}` : ''}` : 'none'}`,
+    `run: ${flow ? `${flow.id} ${flow.after} ${flow.phase}${flow.path === undefined ? '' : ` ${flow.path}`}` : 'none'}`,
     ...(idle === undefined ? [] : [idle]),
     await preCompactReport($),
     'why' in asked ? `notes: none can be written; ${asked.why}` : `notes: ${asked.info.folders.join(', ')}`,
@@ -501,7 +445,7 @@ async function statusReport($: Engine, args = ''): Promise<string> {
   ].join('\n')
 }
 
-/** A typed /exit past the warning level with no note written this session is held once. */
+/** A typed /exit past the warning level is held once, unless this session saved a note that is still open. */
 async function exitDecision($: Engine): Promise<string | undefined> {
   const usage = await $.session.usage()
   const pct = usage.context.percent ?? null
@@ -513,12 +457,11 @@ async function exitDecision($: Engine): Promise<string | undefined> {
     await trace($, '-', 'exit-guard', true, { decision: 'second /exit, allowed', percent: pct })
     return undefined
   }
-  const asked = await askHandoff($)
   // Without the handoff plugin there is no note to offer, so nothing is held.
-  if ('why' in asked || (await findNote($, asked.info.folders, usage.startedAt, () => true))) return undefined
+  if ((await hasOwnNote($, 0)) || 'why' in (await askHandoff($))) return undefined
   exitArmedAt = now
   await trace($, '-', 'exit-guard', true, { decision: 'held', percent: pct })
-  return `Context is at ${pct}% and no handoff note was written this session. /handoff-exit saves one and leaves; /exit again within 60s quits anyway.`
+  return `Context is at ${pct}% and this session has no open handoff note. /handoff-exit saves one and leaves; /exit again within 60s quits anyway.`
 }
 
 /** After our /clear: did the new conversation get the note? Says what to add to its context, and its title. */
@@ -526,7 +469,7 @@ async function verifyClear($: Engine, contexts: readonly string[] | undefined) {
   const pending = pendingClear
   if (!pending) return undefined
   pendingClear = null
-  const { path, title } = pending.note
+  const { path, title } = pending
   const isLoaded = wasLoaded(contexts, pending.loadedText, path)
   await trace($, pending.id, 'load-verify', isLoaded, { path })
   $.ui.toast(isLoaded ? `Handoff "${title}" loaded into the new conversation.` : `The handoff note was not loaded by itself; Claude was told where it is: ${path}`, {
@@ -680,22 +623,18 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
   const s = await readPreCompact($)
   const threshold = knownThreshold()
   const flowActive = (await read($, flowAtom)) !== null
-  // An open note (the skill's or an automatic one) written since the turn that made the last request began
+  // An open note this session saved (the skill's or an automatic one) since the turn that made the last request began
   // already covers this stretch: mid-turn that is the running turn, else the last one.
   const lastTurn = turnRunning ? mainTurnStartedAt : (await readIdle($))?.turnStartedAt
   const since = Math.max(s.epochStartedAt, lastTurn ?? 0)
-  const memo = `${s.epoch}:${since}`
   let skip = preNoteSkip(s, kind, { watch: cfg.preCompactWatch, threshold, flowActive })
-  if (!skip && handedOffFor === memo) skip = 'already-handed-off'
+  if (!skip && (await hasOwnNote($, since))) skip = 'already-handed-off'
   if (!skip && noHandoffIn === s.epoch && kind !== 'backstop') skip = 'no-handoff'
   const asked = skip ? undefined : await askHandoff($)
   const info = asked && 'info' in asked ? asked.info : undefined
   if (asked && !info) {
     skip = 'no-handoff'
     noHandoffIn = s.epoch
-  } else if (info && (await findNote($, info.folders, since, isOpenNote))) {
-    skip = 'already-handed-off'
-    handedOffFor = memo
   }
   if (skip || !info) {
     const key = `${s.epoch}:${skip}:${kind === 'backstop' ? 'b' : ''}`
@@ -718,7 +657,7 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
   })
   if (!flowActive) $.ui.status('handoff: writing a note before auto-compact…')
   // $.model.fork takes no timeout, so a timer aborts it. That reads `aborted`, as Esc's abort does,
-  // so the timer says which it was: a timeout counts as a failure, Esc does not.
+  // so the timer says which it was. Both count as a failed try: each has cost a request.
   const stop = new AbortController()
   let timedOut = false
   const timer = $.clock.after(cfg.preNoteTimeoutMs, () => {
@@ -734,7 +673,7 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
     const rest = { ...base, inFlight: undefined }
     if (base.epoch !== epoch) return rest
     if (r.ok) return { ...rest, notedEpoch: epoch }
-    return reason === 'aborted' ? rest : { ...rest, failures: base.failures + 1 }
+    return { ...rest, failures: base.failures + 1 }
   })
   await trace($, id, 'precompact-done', r.ok, { kind, epoch, ms: (await $.clock.now()) - now, ...(r.ok ? { path: r.path } : { why: r.why, reason }) })
   await refreshStatus($)
@@ -791,6 +730,7 @@ async function resetConversation($: Engine, why: string) {
   steps = []
   lastPointKey = undefined
   await update($, flowAtom, () => null)
+  await update($, savedAtom, () => null)
   await update($, gaugeAtom, () => null)
   await update($, snoozeAtom, () => 0)
   await update($, idleAtom, () => null)
@@ -892,11 +832,11 @@ async function writeIdleNote($: Engine, armedFor: number, scheduledAt: number) {
   const now = await $.clock.now()
   const state = await readIdle($)
   const id = traceId(now)
-  // A note written since this stretch's turn began (a /handoff the person ran, then walked away) already
+  // A note saved since this stretch's turn began (a /handoff the person ran, then walked away) already
   // covers it; a newer automatic note would take its place in the next session.
   const asked = await askHandoff($)
   const info = 'info' in asked ? asked.info : undefined
-  const handedOff = state && info ? (await findNote($, info.folders, state.turnStartedAt, isOpenNote)) !== undefined : false
+  const handedOff = state ? await hasOwnNote($, state.turnStartedAt) : false
   const skip = state ? (idleFireSkip(armedFor, state, (await read($, flowAtom)) !== null, scheduledAt, now, handedOff) ?? (info ? undefined : 'no-handoff')) : 'newer-request'
   if (skip || !state || !info) {
     await trace($, id, 'idle-fire', false, { why: skip, lateMs: now - scheduledAt, ...('why' in asked ? { error: asked.why } : {}) })
@@ -945,6 +885,7 @@ async function writeForkNote($: Engine, kind: ForkKind, id: string, now: number,
     return { ok: false, why: 'save', reason: saved.error }
   }
   const { path } = saved
+  await rememberNote($, path)
   await trace($, id, `${kind}-save`, true, { path, chars: body.length })
   $.ui.toast(`${label} handoff note saved: ${path}`, { timeoutMs: 10_000 })
   // The note is saved: whatever the notification does, it must not make this a failure.
@@ -986,15 +927,9 @@ export const register: Register = (on, options) => {
     await $.command.register({ name: 'handoff-exit', description: 'Write a handoff note, verify it on disk, name the session after it, then /exit.' })
     await $.command.register({ name: 'handoff-autopilot', description: 'Show context level, thresholds, the compact point, the current handoff run and this session\'s trace (all: every session).' })
     await readCompactPoint($, 'start')
-    // A reload drops the module's timers; re-arm from the stored stamp and the run's deadline.
+    // A reload drops the module's timers: the idle note is armed again, and a run ends.
     await armIdle($)
-    // A run reloaded before the skill's turn ended has no deadline yet: it gets a late one.
-    const flow = await read($, flowAtom)
-    if (flow && (flow.phase === 'writing' || flow.deferred)) {
-      const dated: HandoffFlow = flow.deadlineAt === undefined ? { ...flow, deadlineAt: flow.startedAt + 3 * cfg.noteWaitMs } : flow
-      if (dated !== flow) await update($, flowAtom, () => dated)
-      await armNoteDeadline($, dated)
-    }
+    await endAnyFlow($, 'reload', 'the plugin was reloaded')
     return next(e)
   })
 
@@ -1004,7 +939,9 @@ export const register: Register = (on, options) => {
       turnRunning = true
       mainTurnStartedAt = await $.clock.now()
       // Where the hook after a /clear is skipped, nobody took the record: the new conversation has begun without it.
-      if (pendingClear?.hasRun) pendingClear = null
+      pendingClear = null
+      const flow = await read($, flowAtom)
+      if (flow?.phase === 'finishing') await endFlow($, flow.id, 'new-turn', 'a new turn began first')
     }
     return next(e)
   })
@@ -1029,36 +966,31 @@ export const register: Register = (on, options) => {
     const done = await next(e)
     if (e.agentId !== undefined) return done
     turnRunning = false
-    await gauge($)
+    // First, so that no failure below strands the run.
     await advanceFlow($, e.isAborted)
+    await gauge($)
     await recordTurn($, e.durationMs)
     await armIdle($)
     await readCompactPoint($, 'turn')
-    await checkPreNoteGate($, (await $.session.usage()).context.tokens)
+    if (!e.isAborted) await checkPreNoteGate($, (await $.session.usage()).context.tokens)
     return done
   })
 
-  // The person's input lifts the stop from Esc: a run held back by it goes on. Registered before the
-  // commands below, so a typed /handoff-clear sees it already lifted.
+  // The skill's own save says which note is this session's, and this run's if one was waiting when it began.
+  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    const flow = await read($, flowAtom)
+    const r = await next(e)
+    if (r.deny !== undefined || r.isError || r.result?.interrupted) return r
+    const path = savedNotePath(e.command, String(r.result?.stdout ?? ''))
+    if (path === undefined) return r
+    await rememberNote($, path)
+    if (flow) await changeFlow($, flow.id, 'writing', { path })
+    return r
+  })
+
   on('session.stop', async ($, e, next) => {
-    stopped = true
-    void trace($, '-', 'session-stop', true, { isTurnRunning: e.isTurnRunning, source: e.source, via: e.via }).catch(() => undefined)
+    await endAnyFlow($, 'stopped', 'stopped')
     return next(e)
-  })
-  on('prompt.submit', async ($, e, next) => {
-    const r = await next(e)
-    if (r.drop === undefined && isPersonOrigin(e.origin)) {
-      stopped = false
-      void resumeDeferred($, 'prompt')
-    }
-    return r
-  })
-  on('command.run', async ($, e, next) => {
-    const person = isPersonOrigin(e.origin)
-    if (person) stopped = false
-    const r = await next(e)
-    if (person && !NO_RESUME.has(e.command)) void resumeDeferred($, 'command')
-    return r
   })
 
   on('command.run', { command: 'handoff-clear' }, async $ => ({ text: await startFlow($, 'clear') }))
@@ -1161,33 +1093,13 @@ export const register: Register = (on, options) => {
       )
     }
 
-    if (flow?.deferred) {
-      const d = flow.deferred
+    if (flow) {
+      const state = flow.phase === 'writing' ? `waiting for the note (turn ${flow.turnsWaited + 1}/${MAX_WAIT_TURNS}); /${flow.after} once it is on disk` : `note saved · running /${flow.after}…`
       return stack(
         <Box>
-          <Text color="yellow">
-            handoff: stopped after Esc · /{d.command} runs with your next message, or type /handoff-{flow.after} (gives up {clockText(d.since + DEFER_MAX_MS)}){' '}
-          </Text>
-          <Button key="cancel" label="Cancel" hotkey="x" onPress={() => endFlow($, flow.id, 'cancel', true, 'handoff run cancelled; nothing cleared.')} />
+          <Text dimColor>handoff: {state} </Text>
+          <Button key="cancel" label="Cancel" hotkey="x" onPress={() => endFlow($, flow.id, 'cancel', 'cancelled')} />
         </Box>
-      )
-    }
-    if (flow?.phase === 'writing') {
-      return stack(
-        <Box>
-          <Text dimColor>
-            handoff: waiting for the note (turn {flow.turnsWaited + 1}/{MAX_WAIT_TURNS}
-            {flow.deadlineAt === undefined ? '' : `, gives up ${clockText(flow.deadlineAt)}`}); /{flow.after} once it is on disk{' '}
-          </Text>
-          <Button key="cancel" label="Cancel" hotkey="x" onPress={() => endFlow($, flow.id, 'cancel', true, 'handoff run cancelled; nothing cleared.')} />
-        </Box>
-      )
-    }
-    if (flow?.phase === 'finishing') {
-      return stack(
-        <Text dimColor>
-          handoff: {flow.note?.title} · saved · running /{flow.after}…
-        </Text>
       )
     }
 

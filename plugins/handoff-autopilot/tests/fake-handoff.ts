@@ -1,6 +1,7 @@
 // A small stand-in for the handoff plugin. Like the real one it asks a script through `process.run`,
 // so each test's world answers for it.
 import type { On, Register } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
 
 export const FOLDER = '/notes/proj'
 export const LOADED_TEXT = 'Loaded note: '
@@ -45,6 +46,23 @@ export function answerHandoff(on: On, script: { info?: () => object; save?: (inp
     }
   })
   return asked
+}
+
+/** How the handoff skill saves its note. */
+export const SAVE = `sh "/plugins/handoff/scripts/handoff.sh" save "/work/proj" "demo-work" <<'HANDOFF_NOTE'\n# Demo work\nHANDOFF_NOTE`
+
+/** Answers Bash with what the test says it prints; by default Claude runs the skill's save. */
+export function answerBash(on: On) {
+  const says: { stdout: string; isError: boolean; during?: () => Promise<unknown> } = { stdout: '', isError: false }
+  on('tool.call', { tool: 'Bash' }, async () => {
+    await says.during?.()
+    const answer = { result: { stdout: says.stdout, stderr: '', interrupted: false }, text: says.stdout }
+    return says.isError ? { ...answer, isError: true } : answer
+  })
+  return ($: Engine, stdout: string, o: { command?: string; isError?: boolean; agentId?: string; during?: () => Promise<unknown> } = {}) => {
+    Object.assign(says, { stdout, isError: o.isError ?? false, during: o.during })
+    return $.tool.call({ tool: 'Bash' as const, command: o.command ?? SAVE, ...(o.agentId ? { agentId: o.agentId } : {}) })
+  }
 }
 
 /** A note file as the handoff plugin writes it. */

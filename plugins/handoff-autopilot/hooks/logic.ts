@@ -68,6 +68,16 @@ export const isSkillNote = (f: FrontMatter): boolean => isOpenNote(f) && f['writ
 /** The first `# heading` of a Markdown text, at most 60 characters. */
 export const headingOf = (text: string): string | undefined => /^# +(.*\S)/m.exec(text)?.[1]?.slice(0, 60).trim()
 
+/**
+ * The note a Bash command saved: the command runs the handoff skill's save (not an automatic one), and
+ * its output has exactly one line that is the path of a Markdown file.
+ */
+export const savedNotePath = (command: string, stdout: string): string | undefined => {
+  if (!/handoff\.sh["']?\s+save\s+(?!--auto\b)/.test(command)) return undefined
+  const paths = stdout.split(/\r?\n/).filter(line => /^(\/|[A-Za-z]:[\\/]).*\.md$/.test(line))
+  return paths.length === 1 ? paths[0] : undefined
+}
+
 /** Did the new session get this note? Its context then has `loadedText` followed by the note's path. */
 export const wasLoaded = (contexts: readonly string[] | undefined, loadedText: string, path: string): boolean =>
   (contexts ?? []).some(c => c.includes(loadedText + path))

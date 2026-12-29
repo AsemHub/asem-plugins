@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 import { countdownText, IDLE_SETTING_PATH, idleArmSkip, idleCompactAt, idleFireSkip, idleSettingFrom, idleSettingOf, isIdleCompaction, noteBodyOf } from '../hooks/logic'
-import { answerHandoff, FOLDER, INFO, noteText, withHandoff } from './fake-handoff'
+import { answerBash, answerHandoff, FOLDER, INFO, noteText, withHandoff } from './fake-handoff'
 import type { Saved } from './fake-handoff'
 
 const HOME = '/home/t'
@@ -71,7 +71,6 @@ function world(on: On, opts: { tokens: number; claudeJson?: string | null; confi
   mock.store(on)
   mock.env(on, { HOME, ...(opts.configDir === undefined ? {} : { CLAUDE_CONFIG_DIR: opts.configDir }) })
   const files = new Map<string, string>()
-  const mtimes = new Map<string, number>()
   if (opts.claudeJson !== null) files.set(`${opts.configDir ?? HOME}/.claude.json`, opts.claudeJson ?? claudeJson({ mode: 'compact' }))
   const forks: string[] = []
   const toasts: string[] = []
@@ -87,27 +86,12 @@ function world(on: On, opts: { tokens: number; claudeJson?: string | null; confi
       saved.push(input)
       const path = `${FOLDER}/20260102-0304${String(saved.length).padStart(2, '0')}-auto.md`
       files.set(path, noteText({ writtenBy: 'auto', body: input.body }))
-      mtimes.set(path, clock.now())
       return path
     },
   })
   on('fs.read', ($, e) => {
     reads.push(e.path)
     return files.has(e.path) ? { value: files.get(e.path) ?? '' } : { deny: `ENOENT ${e.path}` }
-  })
-  on('fs.list', ($, e) => {
-    const prefix = `${e.path}/`
-    const names = new Set<string>()
-    for (const p of files.keys()) if (p.startsWith(prefix)) names.add(p.slice(prefix.length).split('/')[0] ?? '')
-    return {
-      value: [...names].map(name => ({
-        name,
-        kind: files.has(`${prefix}${name}`) ? ('file' as const) : ('dir' as const),
-        isLink: false,
-        size: files.get(`${prefix}${name}`)?.length ?? 0,
-        mtimeMs: mtimes.get(`${prefix}${name}`) ?? 0,
-      })),
-    }
   })
   on('model.fork', ($, e) => {
     forks.push(e.prompt)
@@ -139,9 +123,10 @@ function world(on: On, opts: { tokens: number; claudeJson?: string | null; confi
   })
   const notes = () => [...files.keys()].filter(p => p.startsWith(`${FOLDER}/`))
   /** A note the handoff skill wrote, at the clock's now. */
-  const handoff = (name: string) => {
+  const runBash = answerBash(on)
+  const handoff = async ($: Engine, name: string) => {
     files.set(`${FOLDER}/${name}`, noteText())
-    mtimes.set(`${FOLDER}/${name}`, clock.now())
+    await runBash($, `${FOLDER}/${name}\n`)
   }
   return { clock, files, forks, toasts, notes, handoff, statuses, reads, timers, notifications, saved, asked }
 }
@@ -209,7 +194,7 @@ test('a /handoff note written in the stretch\'s last turn covers it: no tool-les
   const w = world(on, { tokens: 250_000 })
   await $.session.start(START)
   await w.clock.advance(1_000)
-  w.handoff('20260102-030405-real-work.md')
+  await w.handoff($, '20260102-030405-real-work.md')
   await completeTurn($)
   await w.clock.advance(45 * MIN)
   expect(w.forks).toHaveLength(0)

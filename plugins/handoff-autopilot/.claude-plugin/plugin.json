@@ -75,7 +75,7 @@
     "exitGuard": {
       "type": "boolean",
       "title": "Ask before leaving without a note",
-      "description": "Past the warning level, hold the first /exit if no handoff note was written in this session. A second /exit within 60 seconds leaves.",
+      "description": "Past the warning level, hold the first /exit if this session has saved no handoff note that is still open. A second /exit within 60 seconds leaves.",
       "default": true
     },
     "idleWatch": {

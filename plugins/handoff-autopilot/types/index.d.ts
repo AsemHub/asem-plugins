@@ -1,27 +1,22 @@
 export type HandoffAfter = 'clear' | 'exit'
 
-/** A note file; `title` is its heading. */
-export type HandoffNote = { path: string; title: string }
+/** The last note this session saved itself, by the skill or automatically. */
+export type SavedNote = { path: string; at: number }
 
 export type HandoffFlow = {
   /** trace id for this run, carried through every trace entry */
   id: string
   after: HandoffAfter
-  /** writing: waiting for the skill's note; finishing: clear/exit queued */
+  /** writing: waiting for the skill's note; finishing: the note is checked, and /clear or /exit is about to run */
   phase: 'writing' | 'finishing'
   /** what a session's context contains, before the note's path, when the handoff plugin loaded a note */
   loadedText: string
-  startedAt: number
-  /** main-loop turns completed since the run started with no new note found */
+  /** main-loop turns completed since the run started with no note */
   turnsWaited: number
-  /** set by a turn that ended with no note: past it, with no turn running, the run ends */
-  deadlineAt?: number
-  note?: HandoffNote
-  /**
-   * Set when Esc stopped the session: Claude Code then runs no queued command until the person sends input.
-   * The step that runs again at their next input (the skill, or the finish), and since when.
-   */
-  deferred?: { step: 'skill' | 'finish'; command: string; since: number }
+  /** past it the run ends, unless a turn is still running */
+  deadlineAt: number
+  /** the note the skill saved in this run */
+  path?: string
 }
 
 /** The last main request and its turn. Kept with the idle note off too: the pre-compact note needs the turn. */
@@ -53,7 +48,7 @@ export type PreCompactState = {
   baselineTokens?: number
   /** the epoch a note was written for */
   notedEpoch?: number
-  /** forks that failed this epoch (an error, a timeout, no note in the reply; not Esc): capped, so a failing fork is not retried every step */
+  /** forks that failed this epoch (an error, a timeout, Esc, no note in the reply): capped, so a failing fork is not retried every step */
   failures: number
   /** the context when the last fork of this epoch started: a much smaller one later means a compaction went unseen */
   triedAtTokens?: number
@@ -68,6 +63,7 @@ declare module 'claude-code' {
       gauge: { tokens: number | null; percent: number | null; threshold?: number } | null
       snoozedBelow: number
       flow: HandoffFlow | null
+      saved: SavedNote | null
       idle: IdleState | null
       preCompact: PreCompactState | null
     }
