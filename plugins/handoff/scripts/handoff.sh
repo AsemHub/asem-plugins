@@ -266,7 +266,7 @@ save() {
   [ -n "$folder" ] || fail 'neither CLAUDE_CONFIG_DIR nor HOME is set'
   mkdir -p "$folder" && draft=$(mktemp "$folder/.draft.XXXXXX") || fail "cannot write to $folder"
   claim=
-  trap 'rm -f "$draft"; [ -z "$claim" ] || rmdir "$claim"' EXIT
+  trap 'rm -f "$draft"; [ -z "$claim" ] || rm -f "$claim"' EXIT
   trap 'exit 1' HUP INT TERM
 
   {
@@ -283,16 +283,18 @@ save() {
     fail "the note has $size bytes and the limit is $MAX_BYTES; nothing was saved. Shorten it and save again."
   fi
 
-  # One note per second and folder, so that names always sort by age. mkdir is
-  # atomic everywhere, and a claim left by a crash only blocks its own second.
+  # One note per second and folder, so that names always sort by age. The
+  # shell creates the claim itself: with -C only one process can. Not mkdir: some
+  # versions tell two callers that each made the folder, and a note would be lost.
+  # A claim left by a crash only blocks its own second.
   tries=0
   while :; do
     stamp=$(date -u +%Y%m%d-%H%M%S)
-    if mkdir "$folder/.claim-$stamp" 2>/dev/null; then
+    if (set -C && : >"$folder/.claim-$stamp") 2>/dev/null; then
       claim=$folder/.claim-$stamp
       set -- "$folder/$stamp"-*
       [ -e "$1" ] || break
-      rmdir "$claim"
+      rm -f "$claim"
       claim=
     fi
     tries=$((tries + 1))
@@ -301,7 +303,7 @@ save() {
   done
   file=$folder/$stamp-${slug:-note}.md
   mv "$draft" "$file" || fail "cannot write to $folder"
-  rmdir "$claim"
+  rm -f "$claim"
   claim=
   if [ "$raw" != "$body" ]; then
     echo 'handoff: text that looked like a secret was removed from the note' >&2

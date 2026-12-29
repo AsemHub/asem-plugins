@@ -87,9 +87,18 @@ ok 'done keeps the text' has "$(cat "$third")" third
 rm "$second"
 
 p=$tmp/parallel
-mkdir "$p"
+mkdir "$p" "$tmp/mkdir"
+# Like the mkdir of some Rust coreutils: it can tell two callers that each of them made the folder.
+cat >"$tmp/mkdir/mkdir" <<END
+#!/bin/sh
+[ "\$1" != -p ] || exec "$(command -v mkdir)" "\$@"
+[ ! -e "\$1" ] || exit 1
+sleep 1
+"$(command -v mkdir)" "\$1" 2>/dev/null || [ -d "\$1" ]
+END
+chmod +x "$tmp/mkdir/mkdir"
 for i in 1 2 3 4 5 6; do
-  echo "text $i" | handoff save --auto "$p" same >"$tmp/path$i" &
+  echo "text $i" | PATH="$tmp/mkdir:$PATH" handoff save --auto "$p" same >"$tmp/path$i" &
 done
 wait
 ok 'six saves at once keep six notes' same "$(cat "$base$p"/*.md | grep -c '^text [1-6]$')" 6
@@ -368,7 +377,7 @@ chmod 000 "$file"
 ok 'an empty note is refused' not handoff save "$p" </dev/null 2>/dev/null
 ok 'done without a note fails' not handoff done "$tmp/age/.." 2>/dev/null
 mkdir "$tmp/nogit"
-for tool in date tr sed awk cut cat head wc mktemp mkdir mv rm rmdir sleep; do ln -s "$(command -v $tool)" "$tmp/nogit/$tool"; done
+for tool in date tr sed awk cut cat head wc mktemp mkdir mv rm sleep; do ln -s "$(command -v $tool)" "$tmp/nogit/$tool"; done
 shell_path=$(command -v "$shell")
 full_path=$PATH
 PATH=$tmp/nogit
