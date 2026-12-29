@@ -1,7 +1,8 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { commitDir, expandHome, externalKinds, gitInfoFrom, isExempt, isTrunk, writeTargets } from '../hooks/logic'
+import { commitDir, externalKinds, gitInfoFrom, isExempt, isTrunk, writeTargets } from '../hooks/logic'
+import { expandHome, parseShell } from '../hooks/shell'
 
 const HOME = '/home/t'
 const REPO = '/home/t/repos/app' // on main, protected
@@ -11,32 +12,102 @@ const WT = '/home/t/repos/app/.claude/worktrees/wt-1' // worktree of app, on a f
 const CWD = '/home/t/repos/scratch' // not a repo
 
 describe('logic: what a command does, judged without its strings and heredocs', () => {
-  test('external state: push, gh writes, merges; never words inside strings or heredoc bodies', () => {
-    const kinds = (c: string) => externalKinds(c).map(k => k.kind)
-    expect(kinds('git push origin main')).toEqual(['git-push'])
-    expect(kinds('gh pr create --title x')).toEqual(['gh-write'])
-    expect(kinds('git merge --ff-only feat')).toEqual(['git-history'])
-    expect(kinds('cat hooks/post-edit-format.sh')).toEqual([])
-    expect(kinds('grep -n "git push" notes.md')).toEqual([])
-    expect(kinds("python3 - <<'EOF'\nRE = r'git push|gh pr create'\nEOF")).toEqual([])
-    expect(kinds('git merge-base --is-ancestor a b')).toEqual([])
-    expect(kinds('git tag -l')).toEqual([])
-    expect(kinds('curl -sG https://x/api --data-urlencode q=1')).toEqual([])
-    expect(kinds('curl -s -X POST https://graphql.example.com -d "{ query }"')).toEqual([])
-    expect(kinds('curl -s -X POST https://api.example.com/v1/x -d id=1')).toEqual(['http-write'])
-    expect(kinds("ssh host 'pm2 logs --lines 50'")).toEqual([])
-    expect(kinds("ssh host 'cd app && git pull && pm2 restart web'")).toEqual(['ssh-write'])
+  const parse = (c: string) => parseShell(c, '/w', HOME)
+  const kinds = (c: string) => externalKinds(parse(c)).map(k => k.kind)
+
+  test('changes outside the machine are recognised, however they are spelled', () => {
+    const cases: [string, string[]][] = [
+      ['git push origin main', ['git-push']],
+      ['cd "/my app" && git -C sub -c a=b push', ['git-push']],
+      ['sudo -u deploy git push', ['git-push']],
+      ['sudo -n git push', ['git-push']],
+      ['bash -lc "npm test && git push"', ['git-push']],
+      ['url=$(git push 2>&1)', ['git-push']],
+      ['git merge --ff-only feat', ['git-history']],
+      ['git reset --hard HEAD~1; git tag v1', ['git-history']],
+      ['gh pr create --title x', ['gh-write']],
+      ['gh api repos/a/b/issues -f title=x', ['gh-write']],
+      ['gh api -X DELETE repos/a/b', ['gh-write']],
+      ["gh api graphql -f query='mutation { x }'", ['gh-write']],
+      ['curl -s -X POST https://api.example.com/v1/x -d id=1', ['http-write']],
+      ['curl -sXPOST https://api.example.com', ['http-write']],
+      ['curl --request "DELETE" https://api.example.com', ['http-write']],
+      ["curl --json '{}' https://api.example.com", ['http-write']],
+      ['curl -F file=@a.png https://api.example.com', ['http-write']],
+      ['wget --method=PUT https://api.example.com', ['http-write']],
+      ['scp a.txt host:/srv/', ['remote-copy']],
+      ["ssh -p 22 host 'cd app && git pull && pm2 restart web'", ['ssh-write']],
+      ['sudo systemctl restart nginx', ['service']],
+      ['psql app -c "DELETE FROM users"', ['database']],
+      ["mysql -e 'DROP TABLE x'", ['database']],
+      ['sqlite3 app.db "UPDATE users SET a = 1"', ['database']],
+      ['psql app <<SQL\nINSERT INTO t VALUES (1);\nSQL', ['database']],
+      ['vercel --prod', ['deploy']],
+      ['kubectl -n web apply -f x.yaml', ['deploy']],
+      ['pnpm publish && docker push a/b', ['deploy']],
+      ['terraform apply -auto-approve', ['deploy']],
+    ]
+    for (const [cmd, want] of cases) expect([cmd, kinds(cmd)]).toEqual([cmd, want])
   })
-  test('commits and write targets', () => {
-    expect(commitDir('git add a && git commit -m "x"')).toEqual({ isCommit: true, dir: undefined })
-    expect(commitDir('git -C /r commit -am x')).toEqual({ isCommit: true, dir: '/r' })
-    expect(commitDir('cd /r && git add . && git commit -m x')).toEqual({ isCommit: true, dir: '/r' })
-    expect(commitDir('git log --grep="commit"').isCommit).toBe(false)
-    expect(writeTargets("sed -i 's/a/b/' src/x.py")).toEqual(['src/x.py'])
-    expect(writeTargets('make 2>&1 > /dev/null; echo hi >> log.md')).toEqual(['log.md'])
-    expect(writeTargets("awk 'NR>=600' f.py")).toEqual([])
-    expect(writeTargets("python3 - <<'EOF'\np='a/b.py'; s=open(p).read()\nopen(p,'w').write(s)\nEOF")).toEqual(['a/b.py'])
-    expect(writeTargets('cat > $R/out.log')).toEqual([])
+  test('commands that change nothing outside, and words in strings, heredocs and comments, are not', () => {
+    for (const cmd of [
+      'grep -n "git push" notes.md',
+      "echo 'gh pr create' # git push",
+      "python3 - <<'EOF'\nRE = r'git push|gh pr create'\nEOF",
+      'git commit -m "prepare git push"',
+      'git stash push',
+      'git add src/push.ts && git checkout feat/push-notifications',
+      'git diff src/merge.ts',
+      'git config pull.rebase true',
+      'git push --dry-run',
+      'git merge-base --is-ancestor a b',
+      'git merge --abort',
+      'git tag -l',
+      'gh pr view 3',
+      'gh api repos/a/b',
+      "gh api graphql -f query='{ viewer { login } }'",
+      'curl -sG https://api.example.com --data-urlencode q=1',
+      'curl -s -X POST https://graphql.example.com -d "{ query }"',
+      'curl -o post.html https://example.com',
+      'scp host:/srv/log.txt .',
+      "ssh host 'pm2 logs --lines 50'",
+      'systemctl status nginx',
+      'psql app -c "SELECT * FROM updates"',
+      'npm publish --dry-run',
+      'kubectl get pods',
+      'cat hooks/post-edit-format.sh',
+    ])
+      expect([cmd, kinds(cmd)]).toEqual([cmd, []])
+  })
+  test('the folder a commit runs in', () => {
+    const dir = (c: string) => commitDir(parse(c))
+    expect(dir('git add a && git commit -m "x"')).toBe('/w')
+    expect(dir('git -C /r commit -am x')).toBe('/r')
+    expect(dir('cd /r && git add . && git commit -m x')).toBe('/r')
+    expect(dir('cd "/my app" && cd sub && git commit -m x')).toBe('/my app/sub')
+    expect(dir('git -C "/my app" commit -m x')).toBe('/my app')
+    expect(dir('cd ~/repos/lib; git commit -m x')).toBe(FEAT)
+    expect(dir('cd "$HOME/repos/lib"; git commit -m x')).toBe(FEAT)
+    expect(dir('cd "$DIR" && git commit -m x')).toBeUndefined()
+    expect(dir('git log --grep="commit"')).toBeUndefined()
+  })
+  test('the files a command writes', () => {
+    const files = (c: string) => writeTargets(parse(c))
+    expect(files("sed -i 's/a/b/' src/x.py")).toEqual(['/w/src/x.py'])
+    expect(files(`sed -i '' -e 's/a/b/' "src/my file.py" b.py`)).toEqual(['/w/src/my file.py', '/w/b.py'])
+    expect(files("sed -n 's/a/b/p' src/x.py")).toEqual([])
+    expect(files('make 2>&1 > /dev/null; echo hi >> log.md')).toEqual(['/w/log.md'])
+    expect(files('cd sub && echo hi > "a b.md" 2>err.log')).toEqual(['/w/sub/a b.md', '/w/sub/err.log'])
+    expect(files('echo hi | tee -a "f.md" >/dev/null')).toEqual(['/w/f.md'])
+    expect(files('cat > /r/x.ts <<EOF\na > b\nEOF\necho done')).toEqual(['/r/x.ts'])
+    expect(files("awk 'NR>=600' f.py")).toEqual([])
+    expect(files('git commit -m "a <a@example.com> b"')).toEqual([])
+    expect(files("python3 - <<'EOF'\np='a/b.py'; s=open(p).read()\nopen(p,'w').write(s)\nEOF")).toEqual(['/w/a/b.py'])
+    expect(files('cat > $R/out.log')).toEqual([])
+    expect(files('cd "$R" && echo x > out.log')).toEqual([])
+  })
+  test('unfinished or very long input ends quickly', () => {
+    for (const c of ['echo "a', "echo 'a", 'echo $(a', 'cat <<EOF\nx', 'a `b', '$('.repeat(5000), 'x\\']) expect(Array.isArray(parse(c))).toBe(true)
   })
   test('paths, worktrees and the trunk list', () => {
     expect(isExempt(`${HOME}/.claude/skills/x/SKILL.md`, HOME)).toBe(true)
@@ -95,7 +166,9 @@ function world(on: On, opts: { storeFails?: boolean } = {}) {
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   // The bottom of tool.call stands in for Claude Code: a commit moves HEAD in the repo it runs in.
   let commitIn: { repo: string; files: number } | undefined
+  let hasFailed = false
   on('tool.call', () => {
+    if (hasFailed) return { isError: true, result: 'Exit code 1', text: 'Exit code 1' }
     if (commitIn) {
       const r = repos.find(x => x.top === commitIn!.repo)!
       r.head = `${r.head}x`
@@ -103,7 +176,7 @@ function world(on: On, opts: { storeFails?: boolean } = {}) {
     }
     return { result: 'ok', text: 'ok' }
   })
-  return { repos, gitCalls, willCommit: (repo: string, files: number) => (commitIn = { repo, files }) }
+  return { repos, gitCalls, fail: () => (hasFailed = true), willCommit: (repo: string, files: number) => (commitIn = { repo, files }) }
 }
 
 const START = { cwd: CWD, surface: 'terminal' as const, isInteractive: true }
@@ -164,7 +237,7 @@ test('commit scope is counted after the commit (git add && git commit in one cal
   const viaHome = await $.tool.call({ tool: 'Bash', command: 'cd ~/repos/lib && git commit -am "h"' })
   expect(ctx(viaHome)).toContain('touched 12 files')
   w.willCommit(FEAT, 25)
-  const big = await $.tool.call({ tool: 'Bash', command: `git -C ${FEAT} commit -am "y"` })
+  const big = await $.tool.call({ tool: 'Bash', command: `git -C "${FEAT}" commit -am "y"` })
   expect(ctx(big)).toContain('git reset --soft HEAD~1')
   w.willCommit(FEAT, 3)
   const small = await $.tool.call({ tool: 'Bash', command: `git -C ${FEAT} commit -m "z"` })
@@ -179,12 +252,31 @@ test('a plain command runs no git and gets no note; a push gets its read-back hi
   expect(w.gitCalls).toEqual([])
   const push = await $.tool.call({ tool: 'Bash', command: 'git push origin feat/x' })
   expect(ctx(push)).toContain('git ls-remote')
+  w.fail()
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'git push origin feat/x' }))).toBe('')
+})
+
+test('notebooks are guarded like files, and /rule-guard shows the settings and decisions of this session', async ($, on) => {
+  world(on)
+  await $.session.start(START)
+  const denied = await $.tool.call({ tool: 'NotebookEdit', notebook_path: `${REPO}/src/a.ipynb`, new_source: 'x' })
+  expect((denied as { deny?: string }).deny).toContain('protected branch')
+  const report = await $.command.run({ command: 'rule-guard', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(report.text).toContain('protected: main master')
+  expect(report.text).toContain('a.ipynb')
+})
+
+test('a path that is not absolute does not hang the check', async ($, on) => {
+  world(on)
+  await $.session.start(START)
+  const r = await $.tool.call({ tool: 'Write', file_path: 'C:\\repo\\new.ts', content: 'x' })
+  expect((r as { deny?: string }).deny).toBeUndefined()
 })
 
 test('a Bash write to a tracked file on a protected branch warns (not blocks); untracked or feature-branch files pass', async ($, on) => {
   world(on)
   await $.session.start(START)
-  const warned = await $.tool.call({ tool: 'Bash', command: `sed -i 's/a/b/' ${REPO}/src/x.py` })
+  const warned = await $.tool.call({ tool: 'Bash', command: `sed -i 's/a/b/' "${REPO}/src/x.py"` })
   expect((warned as { deny?: string }).deny).toBeUndefined()
   expect(ctx(warned)).toContain('on main (protected)')
   const untracked = await $.tool.call({ tool: 'Bash', command: `echo x > ${REPO}/src/new.py` })

@@ -4,18 +4,17 @@ import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 import {
   commitDir,
   commitNote,
-  expandHome,
   externalKinds,
   gitInfoFrom,
   isExempt,
   isSourceFile,
   isTrunk,
-  leadingCd,
-  resolvePath,
   words,
   writeTargets,
 } from './logic'
 import type { GitInfo } from './logic'
+import { parseShell } from './shell'
+import type { Command } from './shell'
 
 type Engine = EngineInterface
 
@@ -64,7 +63,11 @@ async function home($: Engine): Promise<string> {
 
 async function nearestDir($: Engine, path: string): Promise<string> {
   let dir = path.replace(/\/[^/]*$/, '') || '/'
-  while (dir !== '/' && !(await $.fs.exists(dir))) dir = dir.replace(/\/[^/]*$/, '') || '/'
+  while (dir !== '/' && !(await $.fs.exists(dir))) {
+    const up = dir.replace(/\/[^/]*$/, '') || '/'
+    if (up === dir) break // not an absolute path with slashes
+    dir = up
+  }
   return dir
 }
 
@@ -122,10 +125,9 @@ async function headOf($: Engine, dir: string): Promise<string | undefined> {
   return (await git($, dir, ['rev-parse', 'HEAD']))?.trim()
 }
 
-async function bashNotes($: Engine, cmd: string, before: { dir?: string; head?: string }): Promise<string[]> {
+async function bashNotes($: Engine, commands: Command[], before: { dir?: string; head?: string }, hasFailed: boolean): Promise<string[]> {
   const notes: string[] = []
   const h = await home($)
-  const cwd = await $.session.cwd()
 
   if (before.dir && before.head !== undefined) {
     const after = await headOf($, before.dir)
@@ -137,15 +139,14 @@ async function bashNotes($: Engine, cmd: string, before: { dir?: string; head?: 
     }
   }
 
-  const kinds = externalKinds(cmd)
+  // A failed command already has Claude's attention, and may have changed nothing.
+  const kinds = hasFailed ? [] : externalKinds(commands)
   if (kinds.length) {
     await trace($, 'read-back', 'hint', { kinds: kinds.map(k => k.kind) })
     notes.push(`Check the result before relying on it: ${kinds.map(k => k.hint).join('; ')}.`)
   }
 
-  const base = resolvePath(expandHome(leadingCd(cmd) ?? '.', h), cwd)
-  for (const t of writeTargets(cmd).slice(0, 12)) {
-    const path = resolvePath(expandHome(t, h), base)
+  for (const path of writeTargets(commands).slice(0, 12)) {
     if (isExempt(path, h, cfg.allowed)) continue
     const info = await gitInfo($, await nearestDir($, path))
     if (!info || !isProtected(info, h)) continue
@@ -159,7 +160,9 @@ async function bashNotes($: Engine, cmd: string, before: { dir?: string; head?: 
 
 async function report($: Engine): Promise<string> {
   const counts = await read($, countsAtom)
-  const recent = (((await $.store.get('trace')) as unknown[] | undefined) ?? []).slice(-12)
+  // The stored log is shared by all sessions.
+  const session = (await $.session.id()).slice(0, 8)
+  const recent = (((await $.store.get('trace')) as { s?: string }[] | undefined) ?? []).filter(r => r.s === session).slice(-12)
   return [
     `protected: ${cfg.protected.join(' ') || '(none)'} · without the block: ${cfg.trunk.join(' ') || '(none)'} · always allowed: ${cfg.allowed.join(' ') || '(none)'} · commit note >${cfg.warnAt}, stronger >${cfg.strongAt} · edit reminder ${cfg.reminder ? 'on' : 'off'}`,
     `this session: ${Object.entries(counts).map(([k, v]) => `${k}=${v}`).join('  ') || 'nothing yet'}`,
@@ -195,16 +198,17 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const cmd = String((e as unknown as { command?: string }).command ?? '')
-    const commit = commitDir(cmd)
+    const commands = parseShell(cmd, await $.session.cwd(), await home($))
     const before: { dir?: string; head?: string } = {}
-    if (commit.isCommit) {
-      before.dir = resolvePath(expandHome(commit.dir ?? leadingCd(cmd) ?? '.', await home($)), await $.session.cwd())
+    const dir = commitDir(commands)
+    if (dir !== undefined) {
+      before.dir = dir
       before.head = (await headOf($, before.dir)) ?? ''
     }
     const ran = await next(e)
     // The command may have switched branches: the next edit must see the new one.
     gitCache.clear()
     if (ran.deny !== undefined) return ran
-    return withContext(ran, await bashNotes($, cmd, before))
+    return withContext(ran, await bashNotes($, commands, before, ran.isError === true))
   })
 }

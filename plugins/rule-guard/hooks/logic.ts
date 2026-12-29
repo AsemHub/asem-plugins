@@ -1,119 +1,172 @@
-// Pure parsing and decisions, no `$`: what a shell command does, judged on its shell text
-// with heredoc bodies and quoted strings taken out (an analysis script that mentions
-// "git push" in a string pushes nothing), and the write targets a command names.
+// Pure decisions, no `$`: what a shell command does, and which edits and commits deserve a word.
 
-export type Heredoc = { interpreter: string; body: string }
-
-/** The command with heredoc bodies removed, and the bodies with the program fed by each. */
-export const splitHeredocs = (cmd: string): { shell: string; bodies: Heredoc[] } => {
-  const lines = cmd.split('\n')
-  const out: string[] = []
-  const bodies: Heredoc[] = []
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] ?? ''
-    out.push(line)
-    const m = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/.exec(line)
-    if (!m) continue
-    const tag = m[2] ?? ''
-    const before = line.slice(0, m.index)
-    const interpreter = /\b(python3?|node|bash|sh|ruby|perl|cat|tee)\b(?!.*\b(python3?|node|bash|sh|ruby|perl|cat|tee)\b)/.exec(before)?.[1] ?? ''
-    const body: string[] = []
-    i++
-    while (i < lines.length && (lines[i] ?? '').trim() !== tag) body.push(lines[i++] ?? '')
-    bodies.push({ interpreter, body: body.join('\n') })
-    out.push(tag)
-  }
-  return { shell: out.join('\n'), bodies }
-}
-
-/** Quoted strings emptied: `grep "git push"` and `echo 'post'` say nothing about effects. */
-export const stripQuoted = (shell: string): string =>
-  shell.replace(/'[^']*'/g, "''").replace(/"(?:[^"\\]|\\.)*"/g, '""')
+import { gitCall, isNamed, options, resolvePath } from './shell'
+import type { Command } from './shell'
 
 export type ExternalKind = { kind: string; hint: string }
 
-const EXTERNAL: { kind: string; re: RegExp; hint: string }[] = [
-  { kind: 'git-push', re: /\bgit\b[^;&|\n]*\bpush\b/, hint: 'it pushed: confirm the remote has it (`git ls-remote origin <branch>` or `git status -sb`)' },
-  { kind: 'gh-write', re: /\bgh\s+((pr|issue|release|repo)\s+(create|merge|close|edit|comment|delete|reopen|ready|review)|api\b[^;&|\n]*(-X|--method)\s*(POST|PUT|PATCH|DELETE))/i, hint: 'it changed GitHub: read it back (`gh pr view` / `gh issue view` / `gh api` GET)' },
-  { kind: 'git-history', re: /\bgit\b[^;&|\n]*\b(merge(?![-\w])|rebase|reset\s+--hard|tag\s+(?!-l\b|--list\b|--contains\b)[-\w]|branch\s+-[dDmM]\b|cherry-pick|revert)/, hint: 'it rewrote or moved history: check `git log --oneline -3` and `git status -sb`' },
-  { kind: 'http-write', re: /\b(curl|wget)\b(?![^;&|\n]*\s(-[a-zA-Z]*G[a-zA-Z]*|--get)\b)[^;&|\n]*(-X\s*(POST|PUT|PATCH|DELETE)|\s--data(-\w+)?\b|\s-d\s|--post-data|--method=(POST|PUT|PATCH|DELETE))/, hint: 'it wrote over HTTP: GET the resource back rather than trusting the response' },
-  { kind: 'remote-shell', re: /(^|[;&|\s])(ssh|scp|rsync)\s+[^;&|\n]*@?[\w.-]+:/, hint: 'it ran on or copied to a remote host: check the result there' },
-  { kind: 'service', re: /\b(systemctl\s+(--user\s+)?(start|stop|restart|enable|disable|reload)|pm2\s+(start|stop|restart|delete|reload))\b/, hint: 'it changed a service: check its status (`systemctl status` / `pm2 status`)' },
-  { kind: 'database', re: /\b(psql|sqlite3|mysql)\b[^;&|\n]*\b(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER)\b/i, hint: 'it wrote to a database: SELECT the rows back' },
-  { kind: 'deploy', re: /\b(vercel\s+(deploy|--prod|promote)|wrangler\s+(deploy|publish)|npm\s+publish|docker\s+push|fly\s+deploy)\b/, hint: 'it deployed or published: check the live version or URL' },
-]
+const HINTS: Record<string, string> = {
+  'git-push': 'a push: confirm the remote has it (`git ls-remote origin <branch>` or `git status -sb`)',
+  'gh-write': 'a change on GitHub: read it back (`gh pr view`, `gh issue view` or a GET with `gh api`)',
+  'git-history': 'a change to git history: check `git log --oneline -3` and `git status -sb`',
+  'http-write': 'a write over HTTP: GET the resource back instead of trusting the response',
+  'remote-copy': 'a copy to another machine: check the files there',
+  'ssh-write': 'a change on another machine: check the result there',
+  service: 'a change to a service: check its status (`systemctl status` or `pm2 status`)',
+  database: 'a write to a database: SELECT the rows back',
+  deploy: 'a deploy or release: check the live version or URL',
+}
 
-/** Kinds of external state a command changes, judged on its shell text with quotes and heredocs out. */
-export const externalKinds = (cmd: string): ExternalKind[] => {
-  const shell = splitHeredocs(cmd).shell
-  const plain = stripQuoted(shell)
-  const hits: ExternalKind[] = EXTERNAL.filter(x => x.re.test(plain)).map(({ kind, hint }) => ({ kind, hint }))
-  // A GraphQL POST that only queries reads; only a mutation writes.
-  if (/\bgraphql\b/i.test(cmd) && !/\bmutation\b/.test(cmd)) {
-    const i = hits.findIndex(h => h.kind === 'http-write')
-    if (i >= 0) hits.splice(i, 1)
+const WRITE_METHOD = /^(POST|PUT|PATCH|DELETE)$/i
+const SQL_WRITE = /\b(INSERT\s+(OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|TRUNCATE\s|(CREATE|DROP|ALTER)\s+\w)/i
+const REMOTE_WRITE = /\b(restart|reload|stop|start|kill|rm|mv|cp|tee|sed\s+-i|git\s+(pull|reset|checkout|merge|switch)|pm2\s+(delete|save)|systemctl\s+(enable|disable)|docker\s+(run|compose|pull)|npm\s+(i|install|ci)|pip\s+install|apt(-get)?\s+install)\b|(?<![0-9&<>])>>?\s*(?!\/dev\/)[\w/~.]/
+
+/** First words (after flags) that publish, deploy or change a remote system, per program. */
+const DEPLOY = new Map(Object.entries({
+  vercel: /^(deploy|promote|rollback)\b|--prod\b/,
+  netlify: /^deploy\b/,
+  firebase: /^deploy\b/,
+  wrangler: /^(deploy|publish)\b/,
+  fly: /^deploy\b/,
+  flyctl: /^deploy\b/,
+  npm: /^publish\b/,
+  pnpm: /^publish\b/,
+  yarn: /^(npm )?publish\b/,
+  bun: /^publish\b/,
+  cargo: /^publish\b/,
+  gem: /^push\b/,
+  twine: /^upload\b/,
+  docker: /^(\S+ )?push\b/,
+  kubectl: /^(\S+ )?(apply|create|delete|patch|replace|scale)\b/,
+  terraform: /^(apply|destroy)\b/,
+  tofu: /^(apply|destroy)\b/,
+}))
+
+const isGitHistory = (sub: string, args: string[]): boolean => {
+  const has = (re: RegExp) => args.some(a => re.test(a))
+  if (sub === 'merge' || sub === 'rebase' || sub === 'cherry-pick' || sub === 'revert') return !has(/^--(abort|quit)$/)
+  if (sub === 'reset') return has(/^--hard$/)
+  if (sub === 'branch') return has(/^(-[dDmM]|--delete|--move)$/)
+  if (sub === 'tag') return args.length > 0 && !has(/^(-l|--list|-n\d*|-v|--verify|--contains|--no-contains|--points-at|--merged|--no-merged)(=|$)/)
+  return false
+}
+
+/** curl's one-letter options that take a value, so that `-sXPOST` and `-H x` are read as curl reads them. */
+const CURL_WITH_VALUE = 'AbcCdDeEFHKmoPQrtTuUwxXyYz'
+
+const isHttpWrite = ({ argv }: Command): boolean => {
+  const opts = options(argv.slice(1), argv[0] === 'curl' ? CURL_WITH_VALUE : '')
+  const method = opts.find(o => ['-X', '--request', '--method'].includes(o.name))?.value
+  if (method !== undefined) return WRITE_METHOD.test(method)
+  if (argv[0] === 'wget') return opts.some(o => /^--(post|body)-(data|file)$/.test(o.name))
+  if (opts.some(o => o.name === '-G' || o.name === '--get')) return false
+  return opts.some(o => /^(-d|-F|-T|--data(-\w+)*|--json|--form(-\w+)?|--upload-file)$/.test(o.name))
+}
+
+const GH_WRITE = /^(create|merge|close|edit|comment|delete|reopen|ready|review|upload|rename|archive|run|rerun|cancel|set)$/
+const GH_THINGS = /^(pr|issue|release|repo|gist|label|workflow|run|secret|variable)$/
+
+const isGhWrite = ({ argv }: Command): boolean => {
+  if (argv[1] !== 'api') return GH_THINGS.test(argv[1] ?? '') && GH_WRITE.test(argv[2] ?? '')
+  const opts = options(argv.slice(2), 'XfFHqtp')
+  const method = opts.find(o => o.name === '-X' || o.name === '--method')?.value
+  if (method !== undefined) return WRITE_METHOD.test(method)
+  // With fields, `gh api` sends a POST unless told otherwise.
+  return opts.some(o => /^(-f|-F|--field|--raw-field|--input)$/.test(o.name))
+}
+
+const isGraphqlRead = ({ argv, stdin }: Command): boolean => {
+  const all = `${argv.join(' ')} ${stdin}`
+  return /\bgraphql\b/i.test(all) && !/\bmutation\b/.test(all)
+}
+
+const kindOf = (c: Command): string | undefined => {
+  const { argv, stdin } = c
+  const name = argv[0] ?? ''
+  const git = gitCall(c)
+  if (git) {
+    if (git.sub === 'push') return git.args.some(a => a === '-n' || a === '--dry-run') ? undefined : 'git-push'
+    return isGitHistory(git.sub, git.args) ? 'git-history' : undefined
   }
-  // ssh by itself is mostly reading logs; the remote command (quoted) decides.
-  const ssh = /(?:^|[;&|\s])ssh\s+(.*)$/s.exec(shell)
-  if (ssh && !hits.some(h => h.kind === 'remote-shell') && REMOTE_WRITE.test(ssh[1] ?? '')) {
-    hits.push({ kind: 'ssh-write', hint: 'it changed state on a remote host: check the result there' })
+  if (name === 'gh') return isGhWrite(c) && !isGraphqlRead(c) ? 'gh-write' : undefined
+  if (name === 'curl' || name === 'wget') return isHttpWrite(c) && !isGraphqlRead(c) ? 'http-write' : undefined
+  if (name === 'scp' || name === 'rsync') return /^[^/]+:/.test(argv.at(-1) ?? '') && argv.length > 2 ? 'remote-copy' : undefined
+  if (name === 'ssh') {
+    const rest = argv.slice(1)
+    while (rest[0]?.startsWith('-')) if (/^-[BbcDEeFIiJLlmOopQRSWw]$/.test(rest.shift() ?? '')) rest.shift()
+    return REMOTE_WRITE.test(`${rest.slice(1).join(' ')} ${stdin}`) ? 'ssh-write' : undefined
   }
-  return hits
+  const words = argv.slice(1).filter(a => !a.startsWith('-'))
+  if (name === 'systemctl') return /^(start|stop|restart|reload|enable|disable)$/.test(words[0] ?? '') ? 'service' : undefined
+  if (name === 'service') return /^(start|stop|restart|reload)$/.test(words[1] ?? '') ? 'service' : undefined
+  if (name === 'pm2') return /^(start|stop|restart|delete|reload)$/.test(words[0] ?? '') ? 'service' : undefined
+  if (/^(psql|mysql|mariadb|sqlite3)$/.test(name)) return SQL_WRITE.test(`${argv.join(' ')} ${stdin}`) ? 'database' : undefined
+  if (argv.some(a => a.startsWith('--dry-run'))) return undefined
+  return DEPLOY.get(name)?.test([...words, ...argv.filter(a => a.startsWith('--'))].join(' ')) ? 'deploy' : undefined
 }
 
-const REMOTE_WRITE = /\b(restart|reload|stop|start|kill|rm|mv|cp|tee|sed\s+-i|git\s+(pull|reset|checkout|merge|switch)|pm2\s+(restart|stop|start|delete|reload|save)|systemctl\s+(restart|stop|start|enable|disable)|docker\s+(run|compose|stop|rm|restart|pull)|npm\s+(i|install|ci)|pip\s+install|apt(-get)?\s+install)\b|(?<![0-9&<>])>>?\s*(?!\/dev\/)[\w/~.]/
+/** Kinds of outside state a command changes, each once. */
+export const externalKinds = (commands: readonly Command[]): ExternalKind[] =>
+  [...new Set(commands.map(kindOf))].filter(k => k !== undefined).map(kind => ({ kind, hint: HINTS[kind] ?? '' }))
 
-/** A `git commit` and the directory it runs in (`git -C d` or a leading `cd d &&`), relative or absolute. */
-export const commitDir = (cmd: string): { isCommit: boolean; dir?: string } => {
-  const plain = stripQuoted(splitHeredocs(cmd).shell)
-  const m = /\bgit\b((?:\s+-C\s+(\S+))?(?:\s+-c\s+\S+)*)\s+commit\b/.exec(plain)
-  if (!m) return { isCommit: false }
-  if (m[2]) return { isCommit: true, dir: unquote(m[2]) }
-  const cd = /(?:^|[;&|]\s*)cd\s+(\S+)\s*(?:&&|;)/.exec(plain.slice(0, m.index))
-  return { isCommit: true, dir: cd?.[1] ? unquote(cd[1]) : undefined }
+/** The folder of the first `git commit`, or undefined when there is none or its folder is not known. */
+export const commitDir = (commands: readonly Command[]): string | undefined => {
+  for (const c of commands) {
+    const git = gitCall(c)
+    if (git?.sub === 'commit') return git.dir
+  }
+  return undefined
 }
 
-/** The directory a command runs in, from a leading `cd d &&`. */
-export const leadingCd = (cmd: string): string | undefined => {
-  const m = /^\s*cd\s+(\S+)\s*(?:&&|;)/.exec(splitHeredocs(cmd).shell)
-  return m?.[1] ? unquote(m[1]) : undefined
-}
-
-const unquote = (s: string): string => s.replace(/^(['"])(.*)\1$/, '$2')
-
-const NOT_A_FILE = /^(\/dev\/|&|\d|-$)/
-
-/** Files a command writes, where it names them plainly (shell redirects, sed -i, tee, Python in a heredoc). */
-export const writeTargets = (cmd: string): string[] => {
-  const { shell, bodies } = splitHeredocs(cmd)
-  // Quoted text is not a redirect: awk 'NR>=600', a commit message's <a@b>, sed's /p'.
-  const plain = stripQuoted(shell.replace(/<<-?\s*(['"]?)[A-Za-z_][A-Za-z0-9_]*\1/g, ' '))
+/** Files a command writes, where it names them plainly: redirects, tee, sed -i, Python given inline. */
+export const writeTargets = (commands: readonly Command[]): string[] => {
   const found = new Set<string>()
-  const add = (p?: string) => {
-    if (!p) return
-    const f = unquote(p).replace(/[;&|)]+$/, '')
-    // A path built from variables names nothing checkable here.
-    if (f && !NOT_A_FILE.test(f) && !f.includes('$')) found.add(f)
-  }
-  for (const m of plain.matchAll(/(?<![0-9&<>])>>?\s*(?!&)(\S+)/g)) add(m[1])
-  for (const m of plain.matchAll(/\btee\s+(?:-a\s+)?(\S+)/g)) add(m[1])
-  for (const m of plain.matchAll(/\bsed\s+(?:-[a-zA-Z]*i[a-zA-Z]*|--in-place)\b((?:\s+(?:-[a-zA-Z]+|-e\s+\S+|'[^']*'|"[^"]*"))*)\s+([^\s;&|]+(?:\s+[^\s;&|-][^\s;&|]*)*)/g)) {
-    for (const f of (m[2] ?? '').split(/\s+/)) add(f)
-  }
-  for (const b of bodies.filter(x => /python/.test(x.interpreter))) {
-    for (const m of b.body.matchAll(/open\(\s*(['"])([^'"]+)\1\s*,\s*['"][wax]/g)) add(m[2])
-    for (const m of b.body.matchAll(/Path\(\s*(['"])([^'"]+)\1\s*\)\s*\.write_(?:text|bytes)/g)) add(m[2])
-    const named = [...b.body.matchAll(/\b(\w+)\s*=\s*(?:pathlib\.)?(?:Path\()?\s*(['"])([^'"]+)\2\s*\)?/g)]
-    for (const n of named) {
-      const v = n[1] ?? ''
-      if (new RegExp(`open\\(\\s*${v}\\s*,\\s*['"][wax]|\\b${v}\\.write_(?:text|bytes)\\(`).test(b.body)) add(n[3])
+  for (const { argv, writes, stdin, dir } of commands) {
+    const add = (p: string | undefined) => {
+      // A path built from variables names nothing that can be checked here.
+      if (p === undefined || !isNamed(p) || p === '-' || p.startsWith('/dev/')) return
+      if (p.startsWith('/')) found.add(resolvePath(p, '/'))
+      else if (dir !== undefined) found.add(resolvePath(p, dir))
+    }
+    writes.forEach(add)
+    const args = argv.slice(1)
+    if (argv[0] === 'tee') args.filter(a => !a.startsWith('-')).forEach(add)
+    if (argv[0] === 'sed') sedFiles(args).forEach(add)
+    if (/^python[\d.]*$/.test(argv[0] ?? '')) {
+      const inline = args.indexOf('-c')
+      pythonFiles(inline >= 0 ? (args[inline + 1] ?? '') : stdin).forEach(add)
     }
   }
   return [...found]
 }
 
+const sedFiles = (args: string[]): string[] => {
+  if (!args.some(a => /^(-[a-zA-Z]*i|--in-place)/.test(a))) return []
+  const files: string[] = []
+  let hasScript = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] ?? ''
+    if (/^-[a-zA-Z]*[ef]$/.test(a) || a === '--expression' || a === '--file') {
+      hasScript = true
+      i++
+    } else if (a !== '' && !a.startsWith('-')) files.push(a) // '' is the backup suffix of macOS's `sed -i ''`
+  }
+  return hasScript ? files : files.slice(1)
+}
+
+const pythonFiles = (code: string): string[] => {
+  const files: string[] = []
+  for (const m of code.matchAll(/open\(\s*(['"])([^'"]+)\1\s*,\s*['"][wax]/g)) files.push(m[2] ?? '')
+  for (const m of code.matchAll(/Path\(\s*(['"])([^'"]+)\1\s*\)\s*\.write_(?:text|bytes)/g)) files.push(m[2] ?? '')
+  for (const m of code.matchAll(/\b(\w+)\s*=\s*(?:pathlib\.)?(?:Path\()?\s*(['"])([^'"]+)\2\s*\)?/g)) {
+    const v = m[1] ?? ''
+    if (new RegExp(`open\\(\\s*${v}\\s*,\\s*['"][wax]|\\b${v}\\.write_(?:text|bytes)\\(`).test(code)) files.push(m[3] ?? '')
+  }
+  return files
+}
+
 export const isSourceFile = (p: string): boolean =>
-  /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|rb|java|kt|swift|c|cc|cpp|h|qml|lua|sh)$/.test(p) && !/\.(test|spec)\.[a-z]+$/.test(p) && !/(^|\/)tests?\//.test(p)
+  /\.(ts|tsx|js|jsx|mjs|cjs|vue|svelte|py|go|rs|rb|php|java|kt|cs|swift|c|cc|cpp|h|qml|lua|sh|css|scss|sql)$/.test(p) && !/\.(test|spec)\.[a-z]+$/.test(p) && !/(^|\/)tests?\//.test(p)
 
 /**
  * Paths the branch block never applies to: Claude's own folder in the home directory (its settings
@@ -144,18 +197,4 @@ export const commitNote = (files: number, warnAt: number, strongAt: number): str
   if (files > strongAt) return `This commit touched ${files} files (over ${strongAt}). If it holds more than one logical change, split it now (\`git reset --soft HEAD~1\`, then commit in parts) before it is pushed.`
   if (files > warnAt) return `This commit touched ${files} files (over ${warnAt}). Check that it is one logical change.`
   return undefined
-}
-
-/** `~/x`, `$HOME/x` and `${HOME}/x` written out, as the shell would. */
-export const expandHome = (p: string, home: string): string => p.replace(/^(?:~|\$\{HOME\}|\$HOME)(?=\/|$)/, home)
-
-export const resolvePath = (p: string, cwd: string): string => {
-  if (p.startsWith('/')) return p
-  const parts = `${cwd.replace(/\/$/, '')}/${p}`.split('/')
-  const out: string[] = []
-  for (const part of parts) {
-    if (part === '..') out.pop()
-    else if (part !== '.' && part !== '') out.push(part)
-  }
-  return `/${out.join('/')}`
 }

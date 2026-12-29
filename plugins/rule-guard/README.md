@@ -28,11 +28,20 @@ blocked.
 **Commits.** Files are counted after the commit, so `git add . && git commit` in one command is counted correctly. Nothing is
 blocked.
 
-**Changes outside your machine.** The plugin recognises `git push`, merges and other history changes, writes with `gh`,
-HTTP writes with `curl` or `wget`, `ssh` and `rsync`, service restarts, database writes, and common deploy and publish
-commands. It reads the command itself and ignores text in quotes and heredocs, so `grep "git push"` gets no reminder.
+**Changes outside your machine.** After a command that succeeded, Claude gets a reminder that says what to check. These are
+recognised, with their arguments and quotes read the way a shell reads them, so `grep "git push"` gets no reminder:
 
-`/rule-guard` shows the settings and the latest decisions.
+| Kind | Commands |
+| --- | --- |
+| Git | `push`, `merge`, `rebase`, `cherry-pick`, `revert`, `reset --hard`, creating or deleting tags, deleting or renaming branches |
+| GitHub | `gh` commands that create, edit, merge, close or delete; `gh api` writes |
+| HTTP | `curl` and `wget` with a writing method, data, a form or an upload |
+| Other machines | `scp` and `rsync` uploads; `ssh` with a command that changes something |
+| Services | start, stop, restart and similar with `systemctl`, `service`, `pm2` |
+| Databases | SQL writes given on the command line or in a heredoc to `psql`, `mysql`, `mariadb`, `sqlite3` |
+| Deploys and releases | `vercel`, `netlify`, `firebase`, `wrangler`, `fly`, `npm`, `pnpm`, `yarn`, `bun`, `cargo`, `gem`, `twine`, `docker push`, `kubectl`, `terraform`, `tofu` |
+
+`/rule-guard` shows the settings and the latest decisions of this session.
 
 ## Settings
 
@@ -45,7 +54,7 @@ Change them in `/config`.
 | Files that may always be edited | empty | File names or path endings, such as `CHANGELOG.md docs/notes.md` |
 | Note for commits above (files) | 10 | When the short note appears |
 | Stronger note for commits above (files) | 20 | When the note suggests splitting the commit |
-| Reminder after editing source files | empty | Your own text, given to Claude once per source file and session. Empty means off |
+| Reminder after editing source files | empty | Your own text, given to Claude once per source file and session. Test files and unusual file types don't count. Empty means off |
 
 Lists are separated by spaces, so names with spaces can't be listed.
 
@@ -53,7 +62,8 @@ Lists are separated by spaces, so names with spaces can't be listed.
 
 - It is a helper, not a security boundary. If git is missing or an unexpected error occurs, the edit goes through. Use branch
   protection on your git host for rules that must hold.
-- Commands are recognised by patterns. Unusual spellings, aliases and scripts are not recognised.
+- Only the commands in the table are recognised. Aliases, scripts (`./deploy.sh`, `npm run deploy`) and SQL read from a file are not.
+- In a new repository without a commit, edits on `main` are allowed.
 - It needs git 2.31 or later.
 - The last 200 decisions are kept on your machine, with file paths and branch names.
 
