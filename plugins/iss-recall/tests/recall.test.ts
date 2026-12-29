@@ -36,12 +36,11 @@ const ISSUES = `# Known issues
 const EXPORT_ERR =
   "Exit code 1\nsrc/export.ts:41\nTypeError: Cannot read properties of undefined (reading 'postalCode')\n    at formatAddress (src/export.ts:41:22)"
 
-type World = { files: Record<string, string>; mtime: number; failWith: string | undefined; reads: number }
+type World = { clock: ReturnType<typeof mock.clock>; files: Record<string, string>; mtime: number; failWith: string | undefined; reads: number }
 
 /** A file map behind $.fs, the session in REPO, and a bottom Bash stub that fails with `failWith`. */
 function world(on: On, cwd = REPO): World {
-  const w: World = { files: { [FILE]: ISSUES }, mtime: 1, failWith: EXPORT_ERR, reads: 0 }
-  const clock = mock.clock(on)
+  const w: World = { clock: mock.clock(on), files: { [FILE]: ISSUES }, mtime: 1, failWith: EXPORT_ERR, reads: 0 }
   mock.store(on)
   mock.env(on, { HOME })
   const dirs = [`${REPO}/.git`, `${BARE}/.git`]
@@ -62,7 +61,6 @@ function world(on: On, cwd = REPO): World {
   on('tool.call', (): ToolCallResult =>
     w.failWith === undefined ? { result: 'ok', text: 'ok' } : { isError: true, result: w.failWith, text: w.failWith },
   )
-  void clock
   return w
 }
 
@@ -162,8 +160,7 @@ test('a bare exit code (grep with no hit) and a command reading known-issues its
 })
 
 test('the same entry for the same command is not repeated within 10 minutes', async ($, on) => {
-  const w = world(on)
-  void w
+  world(on)
   await $.session.start(START)
   const cmd = 'npm run export'
   expect(ctx(await $.tool.call({ tool: 'Bash', command: cmd }))).toContain('ISS-001')
@@ -182,6 +179,60 @@ test('an edit to the file is picked up on the next failure; an unchanged file is
   w.mtime = 2
   expect(ctx(await $.tool.call({ tool: 'Bash', command: 'npm run sync' }))).toContain('ISS-005')
   expect(w.reads).toBe(2)
+})
+
+test('a quoted phrase in another alphabet matches by itself', async ($, on) => {
+  const w = world(on)
+  w.files[FILE] = `${ISSUES}\n## ISS-005: Импорт\n\n**Symptom**: \`не удалось прочитать файл настроек\`.\n`
+  w.failWith = 'Exit code 1\nОшибка: не удалось прочитать файл настроек'
+  await $.session.start(START)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: './import' }))).toContain('ISS-005')
+})
+
+test('a quoted phrase of words that every error uses is no match', async ($, on) => {
+  const w = world(on)
+  w.files[FILE] = `${ISSUES}\n## ISS-005: Missing fixture\n\n**Symptom**: \`No such file or directory\`.\n`
+  w.failWith = 'Exit code 2\nls: cannot access data: No such file or directory'
+  await $.session.start(START)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'ls data' }))).toBe('')
+})
+
+test('the repeat pause ends after 10 minutes', async ($, on) => {
+  const w = world(on)
+  await $.session.start(START)
+  const cmd = 'npm run export'
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: cmd }))).toContain('ISS-001')
+  await w.clock.advance(9 * 60_000)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: cmd }))).toBe('')
+  await w.clock.advance(2 * 60_000)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: cmd }))).toContain('ISS-001')
+})
+
+test('the search stops at the top of the repository, and a new file is found at once', async ($, on) => {
+  const w = world(on, BARE)
+  w.files['/home/t/repos/docs/known-issues.md'] = ISSUES
+  await $.session.start({ ...START, cwd: BARE })
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'npm run export' }))).toBe('')
+  w.files[`${BARE}/docs/known-issues.md`] = ISSUES
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'npm run export' }))).toContain('ISS-001')
+})
+
+test('a file over 2 MB is skipped', async ($, on) => {
+  const w = world(on)
+  w.files[FILE] = ISSUES + ' '.repeat(2 * 1024 * 1024)
+  await $.session.start(START)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'npm run export' }))).toBe('')
+  expect(w.reads).toBe(0)
+})
+
+test('/iss-recall shows the file, the limits and the latest decisions', async ($, on) => {
+  world(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: 'Bash', command: 'npm run export' })
+  const report = await $.command.run({ command: 'iss-recall', args: '', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(report.text).toContain(FILE)
+  expect(report.text).toContain('at most 2 per failure')
+  expect(report.text).toContain('"decision":"matched"')
 })
 
 test('at most maxMatches entries in one note', { options: { maxMatches: 1 } }, async ($, on) => {

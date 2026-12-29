@@ -41,12 +41,14 @@ What the plugin reads:
 | anything else, such as `**Solution**:` | no | Claude reads it when it opens the entry |
 
 Put the exact error text between backticks or double quotes in the Symptom. A quoted piece of 20 characters or more
-that appears in a new error is a match by itself.
+that appears in a new error is a match by itself, unless it holds only words that every error uses, such as "no such file or
+directory".
 
 ## How it matches
 
 - Only failed Bash commands are checked.
-- The file is looked for from the folder the command runs in (a leading `cd` counts) up to the top of the repository.
+- The file is looked for from the folder the command runs in (a leading `cd` counts) up to the top of the
+  repository, at most 12 folders.
 - An error matches an entry when it shares enough words with it, rare words counting more, and at least one of them looks
   like a name from code. A quoted piece of the Symptom also matches.
 - The same entry is not repeated for the same command within ten minutes.
@@ -67,7 +69,8 @@ Change them in `/config`.
 
 - The file name and the `ISS-<number>` headings are fixed.
 - Matching compares words, not meaning. An entry that describes the problem without its error text is rarely found.
-- The common words it ignores are English. Entries in other languages work best with quoted error text.
+- Words are compared in the Latin alphabet, and the common words it ignores are English. For errors in other languages, quote the
+  exact error text.
 - Files over 2 MB are skipped.
 - The Symptom's first line is passed to Claude. In a repository you don't trust, treat that file like any other text in it.
 - The last 200 decisions are kept on your machine, with the first characters of errors that did not match.

@@ -22,7 +22,7 @@ const configFrom = (o: PluginOptions): Thresholds => ({
 
 // Module state is the module's: a reload starts the caches over.
 let cfg: Thresholds = configFrom({})
-const fileOfDir = new Map<string, { at: number; file: string | null }>()
+const fileOfDir = new Map<string, { at: number; file: string }>()
 const indexOf = new Map<string, { mtimeMs: number; size: number; index: Index }>()
 const lastNoted = new Map<string, number>()
 
@@ -55,7 +55,8 @@ async function findIssues($: Engine, start: string): Promise<string | null> {
     if (dir === '/' || dir === home || (await $.fs.exists(`${dir}/.git`))) break
     dir = dir.replace(/\/[^/]*$/, '') || '/'
   }
-  fileOfDir.set(start, { at: now, file })
+  // Only a hit is remembered, so that a file just created is found on the next failure.
+  if (file) fileOfDir.set(start, { at: now, file })
   return file
 }
 
@@ -90,11 +91,12 @@ async function recall($: Engine, cmd: string, text: string): Promise<string | un
   if (!index || index.entries.length === 0) return undefined
   const window = errorWindow(text, [start, cwd, home])
   const tokens = contentTokens(window).size
-  if (tokens < MIN_ERROR_TOKENS) {
+  // Too few words to compare; only a quoted phrase, which is exact, can still match.
+  const matches = score(index, window, cfg).filter(m => tokens >= MIN_ERROR_TOKENS || m.phrase)
+  if (matches.length === 0 && tokens < MIN_ERROR_TOKENS) {
     await trace($, 'too-short', { tokens, head: text.slice(0, 60) })
     return undefined
   }
-  const matches = score(index, window, cfg)
   if (matches.length === 0) {
     await trace($, 'no-match', { file, tokens, head: text.slice(0, 80) })
     return undefined

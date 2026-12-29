@@ -83,6 +83,9 @@ const firstLine = (symptom: string): string => {
   return stripMd((lines[0] ?? '').replace(/^[-*]\s+/, ''))
 }
 
+/** Not only words that every error uses ("no such file or directory"). Other scripts have no such list, so they count. */
+const saysSomething = (s: string): boolean => tokenize(s).length > 0 || /[^\u0000-\u024f\u2000-\u2bff]/.test(s)
+
 /** Quoted spans (backticks, double quotes) split at ellipses: exact error text worth a substring test. */
 const phrasesOf = (symptom: string): string[] => {
   const spans = [...symptom.matchAll(/`([^`\n]+)`|"([^"\n]+)"/g)].map(m => m[1] ?? m[2] ?? '')
@@ -91,7 +94,7 @@ const phrasesOf = (symptom: string): string[] => {
     .flatMap(s => s.split(/\.\.\.|…/))
     .flatMap(s => [s, ...s.split(/[.:;]\s+/)])
     .map(fold)
-    .filter((s, i, all) => s.length >= PHRASE_MIN && all.indexOf(s) === i)
+    .filter((s, i, all) => s.length >= PHRASE_MIN && all.indexOf(s) === i && saysSomething(s))
 }
 
 export const parseIssues = (md: string): Index => {
@@ -135,8 +138,8 @@ export const score = (index: Index, window: string, th: Thresholds): Match[] => 
   const out: Match[] = []
   for (const e of index.entries) {
     const shared = [...e.tokens].filter(t => errTokens.has(t))
-    if (shared.length === 0) continue
     const phrase = e.phrases.find(p => folded.includes(p))
+    if (shared.length === 0 && !phrase) continue
     const s = shared.reduce((sum, t) => sum + (index.idf.get(t) ?? 0), 0) + (phrase ? 3 : 0)
     const hasDistinct = shared.some(t => e.distinct.has(t))
     const byTokens = shared.length >= th.minShared && s >= th.minScore && hasDistinct
@@ -155,7 +158,7 @@ const cut = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` 
 /** One line per match: the entry, where to read it, and why it matched. */
 export const noteFor = (matches: Match[], file: string): string =>
   matches
-    .map(m => `iss-recall: possible match: ${m.id} — ${cut(m.symptom, 140)} (${file}; shared: ${m.phrase ? `"${cut(m.phrase, 40)}", ` : ''}${m.shared.slice(0, 4).join(', ')})`)
+    .map(m => `iss-recall: possible match: ${m.id} — ${cut(m.symptom, 140)} (${file}; shared: ${[...(m.phrase ? [`"${cut(m.phrase, 40)}"`] : []), ...m.shared.slice(0, 4)].join(', ')})`)
     .join('\n')
 
 export const leadingCd = (cmd: string): string | undefined => {
