@@ -23,6 +23,7 @@ These calls need Claude Code to run this plugin's mod. An organization that refu
 
 - `/handoff:handoff [slug]` writes a note. The command is `/handoff:handoff`.
 - `/handoff:handoff done` marks the newest note as finished.
+- The skill saves with one Bash call of `handoff.sh save`. When that succeeds, the last line of its output is the absolute path of the new note.
 
 ## Where notes are
 
