@@ -126,12 +126,16 @@ note "$evil/.handoffs" "$today-000000" open 'text by a stranger'
 echo '*' >"$evil/.handoffs/.gitignore"
 git -C "$evil" add -f .handoffs && git -C "$evil" commit -q -m notes
 git clone -q "$evil" "$tmp/clone"
+ok 'setup: the clone brings a note' [ -f "$tmp/clone/.handoffs/$today-000000-n.md" ]
 ok 'notes that come with a clone are not loaded' same "$(load "$tmp/clone")" ''
 ok 'and new notes do not go there' has "$(echo x | handoff save "$tmp/clone")" "$base"
 rm -rf "$base$tmp/clone"
-git -C "$evil" mv .handoffs .Handoffs && git -C "$evil" commit -q -m case
+# In two steps: where letter case does not count, git refuses to do it in one.
+git -C "$evil" mv .handoffs moved && git -C "$evil" mv moved .Handoffs && git -C "$evil" commit -q -m case
 git clone -q "$evil" "$tmp/clone-case"
+ok 'setup: git tracks the folder in other letters' same "$(git -C "$tmp/clone-case" ls-tree --name-only HEAD)" .Handoffs
 [ -d "$tmp/clone-case/.handoffs" ] || cp -R "$tmp/clone-case/.Handoffs" "$tmp/clone-case/.handoffs"
+ok 'setup: and its note is there' [ -f "$tmp/clone-case/.handoffs/$today-000000-n.md" ]
 ok 'nor when only the letter case differs' same "$(load "$tmp/clone-case")" ''
 mkdir "$tmp/plain"
 note "$tmp/plain/.handoffs" "$today-000000" open
