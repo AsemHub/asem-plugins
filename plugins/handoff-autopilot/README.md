@@ -50,7 +50,7 @@ The plugin asks the model for a note when the context comes within 45,000 tokens
 - The model writes these notes without checking files or git. They are marked as automatic, and the next session is told so.
 - **A note saved before a compaction is not loaded after it**, only in a new session or after `/clear`.
 
-**Idle note, off by default.** Claude Code may also compact a large session that has been idle for most of an hour. With `idleWatch` on, a note is saved about 10 minutes before that. This relies on an undocumented Claude Code setting, which may disappear in any release. Without it, nothing happens.
+**Idle note, off by default.** Claude Code may also compact a large session that has been idle for most of an hour. With `idleWatch` on, a note is saved about 10 minutes before that. If the model has not answered after 60 seconds, there is no note for that pause. This relies on an undocumented Claude Code setting, which may disappear in any release. Without it, nothing happens.
 
 ## Settings
 
@@ -69,7 +69,7 @@ Change them in `/config`.
 | `noteWaitMin` | 5 | Minutes to wait for the note while no turn runs |
 | `preCompactWatch` | on | Save a note before a compaction (one extra model request) |
 | `preNoteLeadTokens` | 45000 | How many tokens before the auto-compact point. Shortened when the window is small |
-| `preNoteTimeoutSec` | 60 | Give up on one try after this many seconds |
+| `preNoteTimeoutSec` | 60 | Give up on one try at an automatic note, also the idle note, after this many seconds |
 | `idleWatch` | off | Save a note before a compaction of an idle session |
 | `idleLeadMin` | 10 | Minutes before the expected idle compaction |
 

@@ -110,8 +110,8 @@
     },
     "preNoteTimeoutSec": {
       "type": "number",
-      "title": "Pre-compact note time limit (seconds)",
-      "description": "Give up on one try at a pre-compact note after this long. A compaction that has to wait for the note waits at most this long for each try.",
+      "title": "Automatic note time limit (seconds)",
+      "description": "Give up on one try at a pre-compact note or an idle note after this long. A compaction that has to wait for the note waits at most this long for each try.",
       "default": 60
     }
   }

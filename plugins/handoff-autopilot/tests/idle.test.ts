@@ -93,8 +93,15 @@ function world(on: On, opts: { tokens: number; claudeJson?: string | null; confi
     reads.push(e.path)
     return files.has(e.path) ? { value: files.get(e.path) ?? '' } : { deny: `ENOENT ${e.path}` }
   })
-  on('model.fork', ($, e) => {
+  let hold: Promise<void> | undefined
+  let release: () => void = () => undefined
+  on('model.fork', async ($, e, next) => {
     forks.push(e.prompt)
+    // The engine answers `aborted` when the caller's signal aborts.
+    const cut = new Promise<'cut'>(r => next.signal.addEventListener('abort', () => r('cut')))
+    if (hold && (await Promise.race([hold, cut])) === 'cut') {
+      return { value: { isAnswered: false, reason: 'aborted', usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }
+    }
     return { value: { isAnswered: true, text: opts.reply ?? NOTE, usage: { input_tokens: 60, output_tokens: 900, cache_read_input_tokens: 250_000, cache_creation_input_tokens: 0 } } }
   })
   on('command.list', () => ({ value: [] }))
@@ -128,7 +135,12 @@ function world(on: On, opts: { tokens: number; claudeJson?: string | null; confi
     files.set(`${FOLDER}/${name}`, noteText())
     await runBash($, `${FOLDER}/${name}\n`)
   }
-  return { clock, files, forks, toasts, notes, handoff, statuses, reads, timers, notifications, saved, asked }
+  /** Holds every fork until the returned function is called. */
+  const holdForks = () => {
+    hold = new Promise<void>(r => (release = r))
+    return () => release()
+  }
+  return { clock, files, forks, holdForks, toasts, notes, handoff, statuses, reads, timers, notifications, saved, asked }
 }
 
 const START = { cwd: CWD, surface: 'terminal' as const, isInteractive: true }
@@ -188,6 +200,36 @@ test('a reply that is not a note writes nothing and says so', IDLE_ON, async ($,
   expect(w.forks).toHaveLength(1)
   expect(w.notes()).toHaveLength(0)
   expect(w.toasts).toEqual(['Idle note not written: the model did not return a note.'])
+})
+
+test('an idle note the model does not answer in time is given up, once', IDLE_ON, async ($, on) => {
+  const w = world(on, { tokens: 250_000 })
+  await $.session.start(START)
+  await completeTurn($)
+  const release = w.holdForks()
+  await w.clock.advance(44 * MIN + 100)
+  expect(w.forks).toHaveLength(1)
+  await w.clock.advance(59_000)
+  expect(w.toasts).toEqual([])
+  await w.clock.advance(2_000)
+  expect(w.toasts).toEqual(['Idle note not written: the model request ended with timeout.'])
+  expect(await autopilotReport($)).toContain('"stage":"idle-fork","ok":false,"ms":60000,"reason":"timeout"')
+  // A late answer changes nothing, and the same idle stretch gets no second request.
+  release()
+  await w.clock.advance(60 * MIN)
+  expect(w.notes()).toHaveLength(0)
+  expect(w.forks).toHaveLength(1)
+})
+
+test('the idle note has the time limit of the pre-compact note', withHandoff({ idleWatch: true, preNoteTimeoutSec: 10 }), async ($, on) => {
+  const w = world(on, { tokens: 250_000 })
+  await $.session.start(START)
+  await completeTurn($)
+  const release = w.holdForks()
+  await w.clock.advance(44 * MIN + 100)
+  await w.clock.advance(11_000)
+  expect(w.toasts).toEqual(['Idle note not written: the model request ended with timeout.'])
+  release()
 })
 
 test('a /handoff note written in the stretch\'s last turn covers it: no tool-less note buries it', IDLE_ON, async ($, on) => {

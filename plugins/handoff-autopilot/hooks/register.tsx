@@ -80,8 +80,8 @@ type Config = Thresholds &
   preCompactWatch: boolean
   /** The token gate writes the note this many tokens before the compact point. */
   preNoteLeadTokens: number
-  /** Bound on one pre-compact fork; a compaction waits at most this long for each. */
-  preNoteTimeoutMs: number
+  /** Bound on the request for one automatic note; a compaction waits at most this long for each. */
+  noteTimeoutMs: number
 }
 
 const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d)
@@ -102,7 +102,7 @@ const configFrom = (o: PluginOptions): Config => ({
   noteWaitMs: num(o.noteWaitMin, 5) * 60_000,
   preCompactWatch: o.preCompactWatch !== false,
   preNoteLeadTokens: num(o.preNoteLeadTokens, 45_000),
-  preNoteTimeoutMs: num(o.preNoteTimeoutSec, 60) * 1_000,
+  noteTimeoutMs: num(o.preNoteTimeoutSec, 60) * 1_000,
 })
 
 // Set by register on every (re)load; module state is the module's, reset by a reload.
@@ -615,7 +615,7 @@ function preNote($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome> {
 async function backstop($: Engine, remainingMs: number): Promise<PreNoteOutcome | 'in-flight'> {
   const joined = preNoteRun
   if (joined) {
-    const boundMs = Math.max(0, Math.min(cfg.preNoteTimeoutMs, remainingMs - BUDGET_MARGIN_MS))
+    const boundMs = Math.max(0, Math.min(cfg.noteTimeoutMs, remainingMs - BUDGET_MARGIN_MS))
     await trace($, '-', 'precompact-gate', true, { kind: 'backstop', decision: 'join', boundMs })
     let timer: { cancel(): void } | undefined
     const out = await Promise.race([joined, new Promise<'in-flight'>(resolve => (timer = $.clock.after(boundMs, () => resolve('in-flight'))))])
@@ -662,17 +662,8 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
     failures: s.failures,
   })
   if (!flowActive) $.ui.status('writing a handoff note before auto-compact…')
-  // $.model.fork takes no timeout, so a timer aborts it. That reads `aborted`, as Esc's abort does,
-  // so the timer says which it was. Both count as a failed try: each has cost a request.
-  const stop = new AbortController()
-  let timedOut = false
-  const timer = $.clock.after(cfg.preNoteTimeoutMs, () => {
-    timedOut = true
-    stop.abort()
-  })
-  const r = await writeForkNote($, 'precompact', id, now, info, stop.signal).catch((err: unknown): ForkOutcome => ({ ok: false, why: 'fork', reason: String(err) }))
-  timer.cancel()
-  const reason = !r.ok && timedOut ? 'timeout' : r.ok ? undefined : r.reason
+  // A request cut short, by its time limit or by Esc, counts as a failed try: it has cost a request.
+  const r = await writeForkNote($, 'precompact', id, now, info).catch((err: unknown): ForkOutcome => ({ ok: false, why: 'fork', reason: String(err) }))
   // A failed fork leaves the approach un-noted, so a later trigger (the backstop) can try again.
   await update($, preCompactAtom, cur => {
     const base = cur ?? s
@@ -681,7 +672,7 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
     if (r.ok) return { ...rest, notedEpoch: epoch }
     return { ...rest, failures: base.failures + 1 }
   })
-  await trace($, id, 'precompact-done', r.ok, { kind, epoch, ms: (await $.clock.now()) - now, ...(r.ok ? { path: r.path } : { why: r.why, reason }) })
+  await trace($, id, 'precompact-done', r.ok, { kind, epoch, ms: (await $.clock.now()) - now, ...(r.ok ? { path: r.path } : { why: r.why, reason: r.reason }) })
   await refreshStatus($)
   return r.ok ? 'written' : 'failed'
 }
@@ -863,12 +854,31 @@ const FORK_LABEL: Record<ForkKind, string> = { idle: 'Idle', precompact: 'Pre-co
 type ForkOutcome = { ok: true; path: string } | { ok: false; why: 'fork' | 'parse' | 'save'; reason?: string }
 
 /**
+ * The one request behind an automatic note. $.model.fork takes no timeout, and one that a timer started has no
+ * turn whose end would stop it, so a timer aborts it. That reads `aborted`, as Esc's abort does: say `timeout` instead.
+ */
+async function forkWithLimit($: Engine, prompt: string) {
+  const stop = new AbortController()
+  let isTimedOut = false
+  const timer = $.clock.after(cfg.noteTimeoutMs, () => {
+    isTimedOut = true
+    stop.abort()
+  })
+  try {
+    const r = await $.model.fork({ prompt }, { signal: stop.signal })
+    return r.isAnswered || !isTimedOut ? r : { ...r, reason: 'timeout' as const }
+  } finally {
+    timer.cancel()
+  }
+}
+
+/**
  * One writer for both fork notes: fork the transcript, check that the reply is a note, have the
  * handoff plugin save it, then toast and notify. Traced as `<kind>-fork`, `<kind>-parse`, `<kind>-save`.
  */
-async function writeForkNote($: Engine, kind: ForkKind, id: string, now: number, info: HandoffInfo, signal?: AbortSignal): Promise<ForkOutcome> {
+async function writeForkNote($: Engine, kind: ForkKind, id: string, now: number, info: HandoffInfo): Promise<ForkOutcome> {
   const label = FORK_LABEL[kind]
-  const r = await $.model.fork({ prompt: forkPrompt(kind, info) }, signal ? { signal } : undefined)
+  const r = await forkWithLimit($, forkPrompt(kind, info))
   const ms = (await $.clock.now()) - now
   if (!r.isAnswered) {
     await trace($, id, `${kind}-fork`, false, { ms, reason: r.reason })
