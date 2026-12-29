@@ -75,7 +75,7 @@ Change them in `/config`.
 
 ## On a company login
 
-With a Team or Enterprise login, or managed settings, Claude Code by default [skips some hooks of plugins you installed yourself](https://code.claude.com/docs/en/plugins/mods/admin). According to that page, most of this plugin still works, and the note is still loaded after `/clear`. What is missing:
+With a Team or Enterprise login, or managed settings, Claude Code by default [skips some hooks of plugins you installed yourself](https://code.claude.com/docs/en/plugins/mods/admin). For this plugin these are `session.compact` and `classic.SessionStart`. According to that page, most of it still works, and the note is still loaded after `/clear`. What is missing:
 
 - A compaction does not wait for a note. If one request jumps past both the 45,000-token mark and the auto-compact point, no note is written.
 - After a compaction, the status line shows the old number until the next turn ends.
