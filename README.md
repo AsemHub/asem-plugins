@@ -36,8 +36,8 @@ claude plugin install iss-recall@asem-plugins
 
 ## Before you install
 
-- **They run code on your machine**, as every plugin with hooks does. The code is short TypeScript and shell without
-  dependencies, so you can read it first.
+- **They run code on your machine**, as every plugin with hooks does. The code is plain TypeScript and shell without
+  dependencies or a build step, so you can read it first.
 - **They send nothing anywhere.** The one exception is `handoff-autopilot`, which can ask Claude to write a note through your
   own Claude Code session; that uses your normal Claude usage.
 - **Company accounts:** on Team and Enterprise logins, and on machines with managed settings, Claude Code skips some plugin
