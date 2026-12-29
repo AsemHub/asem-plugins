@@ -213,6 +213,45 @@ for pad in '' a; do # one of the two puts the cut inside a character
   ok 'the output is valid UTF-8' valid_utf8 "$tmp/out"
 done
 
+# --- the JSON for Claude Code ---
+# decode: checks the hook output with a real JSON parser, prints additionalContext
+if python3 -c '' 2>/dev/null; then
+  decode() { python3 -I -c 'import json, sys
+out = json.loads(sys.stdin.buffer.read().decode())["hookSpecificOutput"]
+assert out["hookEventName"] == "SessionStart"
+sys.stdout.buffer.write(out["additionalContext"].encode())'; }
+elif node -e '' 2>/dev/null; then
+  decode() { node -e 'const bytes = require("fs").readFileSync(0)
+const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+process.stdout.write(JSON.parse(text).hookSpecificOutput.additionalContext)'; }
+elif jq -n 1 >/dev/null 2>&1; then
+  decode() { jq -j .hookSpecificOutput.additionalContext; }
+else
+  echo 'SKIPPED: the JSON tests need python3, node or jq'
+  decode() { return 1; }
+fi
+if [ "$(printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"x"}}' | decode)" = x ]; then
+  p="$tmp/js\"on \\ü"
+  mkdir "$p"
+  controls=$(i=1; while [ $i -lt 32 ]; do printf "\\$(printf %03o $i)"; i=$((i + 1)); done)
+  nasty=$(printf '"q" \\ \\n \\u0041 \\" / \177 %s \360\237\230\200 é\r\n\r\n\ttab\r\n\\' "$controls")
+  printf '%s\n' "$nasty" | handoff save "$p" >/dev/null
+  has "$(load "$p")" "$nasty" >/dev/null || echo 'broken test: the plain text differs'
+  handoff hook "$p" >"$tmp/out"
+  ok 'a nasty note survives JSON' same "$(decode <"$tmp/out")" "$(load "$p")"
+  ok 'the JSON is one line' same "$(wc -l <"$tmp/out" | tr -d ' ')" 1
+  sleep 1
+  printf '%09000d"\\\t😀' 0 | sed 's/0/"\\😀	/g' | handoff save --auto "$p" >/dev/null
+  text=$(handoff hook "$p" | decode)
+  ok 'so does a cut note' same "$text" "$(load "$p")"
+  ok 'and it is still marked as cut' has "$text" 'The note was cut here'
+  ok 'and fits the limit after decoding' [ "$(printf %s "$text" | wc -c)" -lt 10000 ]
+  sleep 1
+  printf 'bad \377\303 bytes\n' | handoff save "$p" >/dev/null
+  ok 'bytes that are not UTF-8 do not break the JSON' has "$(handoff hook "$p" | decode)" ' bytes'
+fi
+ok 'the hook asks for JSON' has "$(cat "$plugin/hooks/hooks.json")" 'handoff.sh\" hook; exit 0'
+
 # --- secrets ---
 # Built from parts, so that secret scanners do not trip over this file.
 p=$tmp/secrets
@@ -283,12 +322,15 @@ no_key 'a key in one line without its end' "KEY=$begin\\n$line\\n$last"
 quiet() { # quiet <command...>: no output at all and exit code 0
   "$@" >"$tmp/out" 2>&1 && [ ! -s "$tmp/out" ]
 }
-ok 'load: project folder is gone' quiet handoff load "$tmp/nowhere"
-ok 'load: no home' quiet env -u HOME -u CLAUDE_CONFIG_DIR "$shell" "$plugin/scripts/handoff.sh" load "$tmp/plain"
-ok 'load: no tools at all' quiet env PATH=/nonexistent "$(command -v "$shell")" "$plugin/scripts/handoff.sh" load "$tmp/plain"
+for how in load hook; do
+  ok "$how: project folder is gone" quiet handoff $how "$tmp/nowhere"
+  ok "$how: no note" quiet handoff $how "$tmp"
+  ok "$how: no home" quiet env -u HOME -u CLAUDE_CONFIG_DIR "$shell" "$plugin/scripts/handoff.sh" $how "$tmp/plain"
+  ok "$how: no tools at all" quiet env PATH=/nonexistent "$(command -v "$shell")" "$plugin/scripts/handoff.sh" $how "$tmp/plain"
+done
 file=$(echo x | handoff save "$p")
 chmod 000 "$file"
-[ -r "$file" ] || ok 'load: unreadable note' quiet handoff load "$p"
+[ -r "$file" ] || ok 'hook: unreadable note' quiet handoff hook "$p"
 ok 'an empty note is refused' not handoff save "$p" </dev/null 2>/dev/null
 ok 'done without a note fails' not handoff done "$tmp/age/.." 2>/dev/null
 mkdir "$tmp/nogit"
@@ -299,6 +341,9 @@ PATH=$tmp/nogit
 file=$(echo no git here | "$shell_path" "$plugin/scripts/handoff.sh" save "$tmp/opted-in")
 ok 'without git installed, saving works' has "$file" "$base$tmp/opted-in/"
 ok 'and so does loading' has "$("$shell_path" "$plugin/scripts/handoff.sh" load "$tmp/opted-in")" "Handoff note: $file"
+ok 'and the hook' has "$("$shell_path" "$plugin/scripts/handoff.sh" hook "$tmp/opted-in")" "\"Handoff note: $file\\n"
+rm "$tmp/nogit/awk"
+ok 'without awk, the hook is silent' quiet "$shell_path" "$plugin/scripts/handoff.sh" hook "$tmp/opted-in"
 PATH=$full_path
 
 # --- the documents say what the code does ---
@@ -322,6 +367,7 @@ for heading in Goal State 'Next step' Decisions 'Tried and failed' 'Open questio
   ok "template section: $heading" has "$template" "## $heading"
 done
 ok 'the contract names the sessions that load a note' has "$contract" '(`startup`) and after `/clear` (`clear`)'
+ok 'the contract names the event' has "$contract" '`additionalContext` of the mod event `classic.SessionStart`'
 ok 'the hook runs for exactly these' has "$(cat "$plugin/hooks/hooks.json")" '"matcher": "startup|clear"'
 mod=$(cat "$plugin/hooks/register.ts")
 for name in $(printf '%s\n' "$info" | sed -n '/^template:$/q;s/=.*//p' | sort -u); do

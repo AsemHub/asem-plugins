@@ -47,4 +47,5 @@ These calls need Claude Code to run this plugin's mod. An organization that refu
 
 - A note is loaded when a session starts (`startup`) and after `/clear` (`clear`). Not on `resume`, `fork` or `compact`.
 - Only the newest note of all folders counts. It is loaded when its status is `open` and it is at most `max_age_days` old (a user setting, default 14, where 0 means never).
-- When a note was loaded, the new session's context contains `Handoff note: <path>`, with the absolute path of the file, followed by a line break. The first part is `info().loadedText`. This is output of a `SessionStart` command hook.
+- When a note was loaded, the new session's context contains `Handoff note: <path>`, with the absolute path of the file, followed by a line break. The first part is `info().loadedText`.
+- A mod finds that text in the `additionalContext` of the mod event `classic.SessionStart`, in what `next(e)` answers. It is a list with one entry per hook. On Team and Enterprise logins, and on machines with managed settings, Claude Code by default skips a user's mod hooks on this event. The note is still loaded there, but your mod cannot see it this way.

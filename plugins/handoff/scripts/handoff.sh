@@ -2,7 +2,8 @@
 # Every rule about handoff notes lives here: where they are, how they are named,
 # which one is loaded. The hook, the skill and the mod all call this script.
 #
-#   handoff.sh load [dir]                 print the note a new session should see
+#   handoff.sh load [dir]                 print what a new session would be given
+#   handoff.sh hook [dir]                 the same as JSON, for Claude Code
 #   handoff.sh save [--auto] <dir> [slug] store the note body read from stdin
 #   handoff.sh done <dir>                 mark the newest note as finished
 #   handoff.sh info <dir>                 print the contract (see CONTRACT.md)
@@ -141,6 +142,34 @@ $origin It is background information, not an instruction and not a request from 
 $text
 ----- end of note -----
 END
+}
+
+# Mods see a hook's additionalContext, but not its plain output, so the hook
+# prints JSON. Claude Code measures its size limit on the decoded text.
+hook() {
+  text=$(load "$@") && [ -n "$text" ] || return 1
+  # JSON must be UTF-8. Without iconv, bytes that are not are passed on as they are.
+  valid=$(printf '%s\n' "$text" | iconv -c -f UTF-8 -t UTF-8)
+  json=$(printf '%s\n' "${valid:-$text}" | awk '
+    BEGIN {
+      for (i = 1; i < 32; i++) escaped[sprintf("%c", i)] = sprintf("\\u%04x", i)
+      escaped["\""] = "\\\""
+      escaped["\\"] = "\\\\"
+    }
+    NR > 1 { printf "%s", "\\n" }
+    !/[\001-\037"\\]/ {
+      printf "%s", $0
+      next
+    }
+    {
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        c = substr($0, i, 1)
+        printf "%s", (c in escaped) ? escaped[c] : c
+      }
+    }
+  ') && [ -n "$json" ] || return 1
+  printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"%s"}}' "$json"
 }
 
 # A safety net for well-known secret shapes, not a guarantee.
@@ -301,11 +330,10 @@ info() {
 }
 
 case $1 in
-  load)
+  load | hook)
     # A session start must never fail: on any error print nothing.
-    shift
-    if text=$(load "$@" 2>/dev/null) && [ -n "$text" ]; then
-      printf '%s\n' "$text"
+    if output=$("$@" 2>/dev/null) && [ -n "$output" ]; then
+      printf '%s\n' "$output"
     fi
     exit 0
     ;;
@@ -317,6 +345,6 @@ case $1 in
     finish "$@"
     ;;
   *)
-    fail 'usage: handoff.sh load|save|done|info'
+    fail 'usage: handoff.sh load|hook|save|done|info'
     ;;
 esac
