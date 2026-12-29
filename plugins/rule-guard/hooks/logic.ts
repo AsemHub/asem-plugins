@@ -37,11 +37,11 @@ const changesMachine = (c: Command, depth: number): boolean => {
 }
 
 /** What `vercel` does besides deploying; it deploys when none of these is named. */
-const VERCEL_OTHER = 'alias|bisect|blob|build|cache|certs|curl|dev|dns|domains|env|flags|git|help|init|inspect|install|integration|link|list|login|logout|logs|ls|open|project|projects|pull|switch|target|teams|telemetry|whoami'
+const VERCEL_OTHER = 'alias|bisect|blob|build|cache|certs|curl|dev|dns|domains|env|flags|git|help|init|inspect|install|integration|link|list|login|logout|logs|ls|open|project|projects|pull|remove|rm|switch|target|teams|telemetry|whoami'
 
 /** First words (after flags) that publish, deploy or change a remote system, per program. */
 const DEPLOY = new Map(Object.entries({
-  vercel: new RegExp(`^(deploy|redeploy|promote|rollback)\\b|^(?!(.* )?(${VERCEL_OTHER}|--version)( |$))`),
+  vercel: new RegExp(`^(deploy|redeploy|promote|rollback)\\b|--prod\\b|^(?!(.* )?(${VERCEL_OTHER}|--version)( |$))`),
   netlify: /^deploy\b/,
   firebase: /^deploy\b/,
   wrangler: /^(deploy|publish)\b/,
