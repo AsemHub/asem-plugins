@@ -1,0 +1,22 @@
+{
+  "name": "handoff",
+  "displayName": "Handoff",
+  "version": "1.0.0",
+  "description": "Write a short note about the work in progress, and have the next Claude Code session in the same project start with it.",
+  "author": { "name": "Asem Alakabani", "url": "https://github.com/AsemHub" },
+  "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/handoff",
+  "repository": "https://github.com/AsemHub/asem-plugins",
+  "license": "MIT",
+  "engines": { "claude-code": ">=2.1.287" },
+  "keywords": ["handoff", "context", "session", "notes"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "max_age_days": {
+      "type": "number",
+      "title": "Load notes up to this many days old",
+      "description": "Older notes stay on disk but are not loaded. 0 turns automatic loading off.",
+      "default": 14,
+      "min": 0
+    }
+  }
+}

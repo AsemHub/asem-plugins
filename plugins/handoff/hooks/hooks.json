@@ -1,0 +1,18 @@
+{
+  "description": "Loads the newest open handoff note when a session starts or is cleared.",
+  "modules": ["./register.ts"],
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/scripts/handoff.sh\" load; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
