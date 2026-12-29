@@ -252,6 +252,21 @@ if [ "$(printf '{"hookSpecificOutput":{"hookEventName":"SessionStart","additiona
   ok 'so does a cut note' same "$text" "$(load "$p")"
   ok 'and it is still marked as cut' has "$text" 'The note was cut here'
   ok 'and fits the limit after decoding' [ "$(printf %s "$text" | wc -c)" -lt 10000 ]
+  # The tools read in blocks. These shifts put every byte of a 2-, 3- and
+  # 4-byte character at the end of every block, whatever its size.
+  p=$tmp/blocks
+  mkdir "$p"
+  wide=$(printf '%860s' '' | sed 's/ /é€😀/g')
+  for pad in '' 1 12 123 1234 12345 123456 1234567 12345678; do
+    rm -rf "${base:?}$p"
+    printf '%s\n' "$pad$wide" | handoff save "$p" >"$tmp/path"
+    text=$(load "$p")
+    ok "wide characters are saved and loaded unchanged (shift ${#pad})" has "$text" "
+$pad$wide
+-----"
+    ok "and handed over unchanged (shift ${#pad})" same "$(handoff hook "$p" | decode)" "$text"
+  done
+  p="$tmp/js\"on \\ü"
   sleep 1
   printf 'bad \377\303 bytes\n' | handoff save "$p" >/dev/null
   ok 'bytes that are not UTF-8 do not break the JSON' has "$(handoff hook "$p" | decode)" ' bytes'
