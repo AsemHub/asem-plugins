@@ -1,0 +1,118 @@
+{
+  "name": "handoff-autopilot",
+  "displayName": "Handoff Autopilot",
+  "version": "1.0.0",
+  "description": "Shows how close a session is to Claude Code's auto-compact point and hands it off in one press: writes a handoff note, checks that it is on disk, then runs /clear or /exit. Also saves a note by itself before Claude Code compacts the conversation.",
+  "author": {
+    "name": "Asem Alakabani",
+    "url": "https://github.com/AsemHub"
+  },
+  "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/handoff-autopilot",
+  "repository": "https://github.com/AsemHub/asem-plugins",
+  "license": "MIT",
+  "engines": {
+    "claude-code": ">=2.1.339"
+  },
+  "dependencies": [
+    "handoff"
+  ],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "warnAtPctOfCompact": {
+      "type": "number",
+      "title": "Warn at (% of auto-compact point)",
+      "description": "The auto-compact point is the context size at which Claude Code summarizes the conversation by itself. At this share of it, the status line starts suggesting a handoff.",
+      "default": 70
+    },
+    "bandAtPctOfCompact": {
+      "type": "number",
+      "title": "Show the handoff bar at (% of auto-compact point)",
+      "description": "At this share of the auto-compact point, a bar with Handoff & clear, Handoff & exit and Snooze appears above the prompt.",
+      "default": 80
+    },
+    "urgentAtPctOfCompact": {
+      "type": "number",
+      "title": "Urgent at (% of auto-compact point)",
+      "description": "At this share of the auto-compact point, a message pops up and /handoff-clear is suggested in the prompt.",
+      "default": 92
+    },
+    "warnAt": {
+      "type": "number",
+      "title": "Warn at (% of context window, fallback)",
+      "description": "Used only while the auto-compact point is unknown (auto-compact is off, or the session has not sent a request yet): the status line starts suggesting a handoff at this share of the model's context window.",
+      "default": 30
+    },
+    "bandAt": {
+      "type": "number",
+      "title": "Show the handoff bar at (% of context window, fallback)",
+      "description": "Used only while the auto-compact point is unknown: the handoff bar appears at this share of the model's context window.",
+      "default": 38
+    },
+    "urgentAt": {
+      "type": "number",
+      "title": "Urgent at (% of context window, fallback)",
+      "description": "Used only while the auto-compact point is unknown: the pop-up message and the /handoff-clear suggestion come at this share of the model's context window.",
+      "default": 50
+    },
+    "snoozeStep": {
+      "type": "number",
+      "title": "Snooze step (percentage points)",
+      "description": "Snooze hides the handoff bar until the context has grown by this many more percentage points.",
+      "default": 10
+    },
+    "alwaysOffer": {
+      "type": "boolean",
+      "title": "Always show the handoff buttons",
+      "description": "Keep a one-line row with the clear and exit buttons above the prompt at any context size. When off, they appear only with the handoff bar.",
+      "default": true
+    },
+    "titleFromNote": {
+      "type": "boolean",
+      "title": "Name the new session after the note",
+      "description": "After a handoff and /clear, give the new session the note's heading as its title.",
+      "default": true
+    },
+    "exitGuard": {
+      "type": "boolean",
+      "title": "Ask before leaving without a note",
+      "description": "Past the warning level, hold the first /exit if no handoff note was written in this session. A second /exit within 60 seconds leaves.",
+      "default": true
+    },
+    "idleWatch": {
+      "type": "boolean",
+      "title": "Idle note",
+      "description": "Claude Code may compact a large session that has been idle for most of an hour. When this is on, a handoff note is saved shortly before that. It relies on an undocumented Claude Code setting, read from .claude.json; where that setting is missing, nothing happens.",
+      "default": false
+    },
+    "idleLeadMin": {
+      "type": "number",
+      "title": "Idle note lead (minutes)",
+      "description": "With the idle note on, save it this many minutes before the expected idle compaction.",
+      "default": 10
+    },
+    "noteWaitMin": {
+      "type": "number",
+      "title": "Wait for the note (minutes)",
+      "description": "If Claude finishes its turn and no handoff note is found, wait this long for one, then give up. Nothing is cleared in that case.",
+      "default": 5
+    },
+    "preCompactWatch": {
+      "type": "boolean",
+      "title": "Pre-compact note",
+      "description": "Before Claude Code compacts a nearly full conversation, ask the model for a handoff note based on the conversation so far, and save it. This costs one extra model request each time.",
+      "default": true
+    },
+    "preNoteLeadTokens": {
+      "type": "number",
+      "title": "Pre-compact note lead (tokens)",
+      "description": "Save the pre-compact note when the context is this many tokens below the auto-compact point. With a small context window the distance is shortened.",
+      "default": 45000
+    },
+    "preNoteTimeoutSec": {
+      "type": "number",
+      "title": "Pre-compact note time limit (seconds)",
+      "description": "Give up on one try at a pre-compact note after this long. A compaction that has to wait for the note waits at most this long for each try.",
+      "default": 60
+    }
+  }
+}
