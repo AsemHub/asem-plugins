@@ -93,7 +93,7 @@
     "noteWaitMin": {
       "type": "number",
       "title": "Wait for the note (minutes)",
-      "description": "If Claude finishes its turn and no handoff note is found, wait this long for one, then give up. Nothing is cleared in that case.",
+      "description": "While no turn runs and there is no handoff note yet, wait this long for one, then give up. Nothing is cleared in that case.",
       "default": 5
     },
     "preCompactWatch": {

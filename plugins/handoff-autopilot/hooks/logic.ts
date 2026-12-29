@@ -70,12 +70,18 @@ export const headingOf = (text: string): string | undefined => /^# +(.*\S)/m.exe
 
 /**
  * The note a Bash command saved: the command runs the handoff skill's save (not an automatic one), and
- * its output has exactly one line that is the path of a Markdown file.
+ * its output has exactly one line that is the path of a Markdown file. Text alone can be imitated: see `isNewNote`.
  */
 export const savedNotePath = (command: string, stdout: string): string | undefined => {
   if (!/handoff\.sh["']?\s+save\s+(?!--auto\b)/.test(command)) return undefined
   const paths = stdout.split(/\r?\n/).filter(line => /^(\/|[A-Za-z]:[\\/]).*\.md$/.test(line))
   return paths.length === 1 ? paths[0] : undefined
+}
+
+/** Is it a file directly in one of the note folders, named with a UTC time (whole seconds) not before `since`? */
+export const isNewNote = (path: string, folders: readonly string[], since: number): boolean => {
+  const [, folder = '', y, mo, d, h, mi, s] = /^(.*)[\\/](\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-[^\\/]*$/.exec(path) ?? []
+  return folders.includes(folder) && Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`) >= Math.floor(since / 1000) * 1000
 }
 
 /** Did the new session get this note? Its context then has `loadedText` followed by the note's path. */

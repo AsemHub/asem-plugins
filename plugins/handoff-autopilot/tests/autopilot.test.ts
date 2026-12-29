@@ -116,7 +116,9 @@ function world(on: On, opts: { percent: number; info?: () => object }) {
   const injected: string[] = []
   on('classic.SessionStart', () => ({ additionalContext: [...injected] }))
   /** A note appears on disk: another session's, unless this one's skill printed its path. */
-  const put = (name: string, text = noteText()) => void files.set(`${FOLDER}/${name}`, { text, mtimeMs: clock.now() })
+  const remove = (name: string) => void files.delete(`${FOLDER}/${name}`)
+  const putAt = (path: string, text = noteText()) => void files.set(path, { text, mtimeMs: clock.now() })
+  const put = (name: string, text?: string) => putAt(`${FOLDER}/${name}`, text)
   /** The handoff skill saves its note. */
   const save = async ($: Engine, name: string, o: { text?: string; agentId?: string } = {}) => {
     put(name, o.text)
@@ -129,11 +131,11 @@ function world(on: On, opts: { percent: number; info?: () => object }) {
     readsLeft = n
     return () => release()
   }
-  return { clock, ran, injected, toasts, listed, asked, failing, put, runBash, save, holdRead, isHeld: () => readsLeft <= 0, setPercent: (p: number) => (percent = p), setBusy: (b: boolean) => (busy = b) }
+  return { clock, ran, injected, toasts, listed, asked, failing, put, putAt, remove, runBash, save, holdRead, isHeld: () => readsLeft <= 0, setPercent: (p: number) => (percent = p), setBusy: (b: boolean) => (busy = b) }
 }
 
-const completeTurn = ($: Engine) =>
-  $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't', reason: 'answer' })
+const completeTurn = ($: Engine, turnId = 't') =>
+  $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId, reason: 'answer' })
 
 const START = { cwd: CWD, surface: 'terminal' as const, isInteractive: true }
 
@@ -401,7 +403,7 @@ test('where the hook after /clear is skipped, the record does not reach a later 
   // No SessionStart reaches the plugin; the new conversation begins, and much later the person clears it.
   await $.session.end({ reason: 'clear', sessionId: 'sid', resume: { id: 'sid' } })
   await $.turn.start({ text: 'next task', turnId: 't2' })
-  await completeTurn($)
+  await completeTurn($, 't2')
   const later = await $.classic.SessionStart({ source: 'clear' })
   expect(later.sessionTitle).toBeUndefined()
   expect(later.additionalContext ?? []).toEqual([])
@@ -436,6 +438,7 @@ async function savedRun($: Engine, w: ReturnType<typeof world>, command = 'hando
   expect(w.ran).toEqual(['handoff:handoff'])
 }
 const NAME = '20260102-030405-mine.md'
+const typed = (text: string, turnId?: string) => ({ text, wait: false, origin: { kind: 'composer' as const }, ...(turnId ? { turnId } : {}) })
 const clearedOrLeft = (w: { ran: string[] }) => w.ran.filter(c => c === 'clear' || c === 'exit')
 async function press($: Engine, key: string) {
   const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
@@ -454,6 +457,7 @@ const INTERRUPTIONS: Record<string, ($: Engine, w: ReturnType<typeof world>) => 
   Cancel: $ => press($, 'cancel'),
   Esc: $ => $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' }),
   "the person's own /clear": $ => $.session.end({ reason: 'clear', sessionId: 'sid', resume: { id: 'sid' } }),
+  'a typed message': $ => $.prompt.submit(typed('wait, one more thing', 't')),
   'a new turn': $ => $.turn.start({ text: 'one more thing', turnId: 't2' }),
   'a reload': $ => $.session.start(START),
   'the note marked as finished': async ($, w) => w.put(NAME, noteText({ status: 'done' })),
@@ -475,7 +479,7 @@ for (const [what, interrupt] of Object.entries(INTERRUPTIONS)) {
         await w.clock.advance(200)
         expect(clearedOrLeft(w)).toEqual([])
         // Nor does it later, with the next message or after any wait.
-        await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' as const } })
+        await $.prompt.submit(typed('go on'))
         await completeTurn($)
         await w.clock.advance(30 * 60_000)
         expect(clearedOrLeft(w)).toEqual([])
@@ -629,7 +633,7 @@ test('a new turn that begins at the check and ends while the session is still bu
   release()
   await ended
   await w.clock.advance(100)
-  await completeTurn($)
+  await completeTurn($, 't2')
   await w.clock.advance(60_000)
   expect(clearedOrLeft(w)).toEqual([])
 })
@@ -654,7 +658,7 @@ test('a turn that begins and ends while the run waits to clear stops it', withHa
   await completeTurn($)
   await w.clock.advance(100)
   await $.turn.start({ text: 'one more thing', turnId: 't2' })
-  await completeTurn($)
+  await completeTurn($, 't2')
   w.setBusy(false)
   await w.clock.advance(60_000)
   expect(clearedOrLeft(w)).toEqual([])
@@ -758,7 +762,7 @@ test('pressed after Esc, the run ends at once and says to type the command', wit
   await w.clock.advance(100)
   expect(await isRunning($)).toBe(false)
   expect(w.toasts.at(-1)).toContain('type /handoff-clear')
-  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' as const } })
+  await $.prompt.submit(typed('go on'))
   await completeTurn($)
   await w.clock.advance(60_000)
   expect(w.ran).toEqual([])
@@ -812,3 +816,94 @@ for (const [name, prepare, isHeld] of [
     expect(w.ran.includes('exit')).toBe(!isHeld)
   })
 }
+
+test('a message typed into the running turn ends the run and says where the note is', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  await $.prompt.submit(typed('also handle the empty case', 't'))
+  expect(await isRunning($)).toBe(false)
+  expect(w.toasts.at(-1)).toContain('you sent a message')
+  expect(w.toasts.at(-1)).toContain(`${FOLDER}/${NAME}`)
+  await completeTurn($)
+  await w.clock.advance(20 * 60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+})
+
+for (const origin of [{ kind: 'channel' as const, server: 'chat' }, { kind: 'unclassified' as const }]) {
+  test(`a message of origin ${origin.kind} ends the run too`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await savedRun($, w)
+    await $.prompt.submit({ ...typed('wait', 't'), origin })
+    await completeTurn($)
+    await w.clock.advance(100)
+    expect(clearedOrLeft(w)).toEqual([])
+  })
+}
+
+for (const [name, prompt] of [
+  ['the run\'s own skill command', { text: '/handoff:handoff', command: { name: 'handoff:handoff', args: '' }, wait: false, origin: { kind: 'plugin' as const, name: 'handoff-autopilot' } }],
+  ['a background task\'s notice', { text: 'done', wait: false, origin: { kind: 'task-notification' as const }, turnId: 't' }],
+] as const) {
+  test(`${name} is no message of the person\'s: the run goes on`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await savedRun($, w)
+    await $.prompt.submit(prompt)
+    await completeTurn($)
+    await w.clock.advance(100)
+    expect(clearedOrLeft(w)).toEqual(['clear'])
+  })
+}
+
+const at = (ms: number) => new Date(ms).toISOString().replace(/[-:]|\..*/g, '').replace('T', '-')
+for (const [name, seconds, folder, isTaken] of [
+  ['of this second', 0, FOLDER, true],
+  ['from the second before the save began', -1, FOLDER, false],
+  ['from last year', -365 * 86_400, FOLDER, false],
+  ['in another folder', 0, '/tmp/elsewhere', false],
+  ['in a folder below the note folder', 0, `${FOLDER}/old`, false],
+] as const) {
+  test(`a printed note ${name} is ${isTaken ? '' : 'not '}taken`, withHandoff(), async ($, on) => {
+    const w = world(on, { percent: 41 })
+    await $.session.start(START)
+    await w.clock.advance(400 * 86_400_000 + 700)
+    await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+    await w.clock.advance(5_000)
+    const path = `${folder}/${at(w.clock.now() + seconds * 1000)}-x.md`
+    w.putAt(path)
+    await w.runBash($, `${path}\n`, { command: `echo "sh handoff.sh save x"; echo ${path}` })
+    await completeTurn($)
+    await w.clock.advance(100)
+    expect(clearedOrLeft(w)).toEqual(isTaken ? ['clear'] : [])
+    // The hold on /exit goes by the same rule.
+    if (!isTaken) {
+      await $.command.run({ command: 'exit', args: '', ...composer })
+      expect(clearedOrLeft(w)).toEqual([])
+    }
+  })
+}
+
+test('the end of an earlier turn does not hide that the next one runs', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  await completeTurn($, 't')
+  await w.clock.advance(60_000)
+  expect(clearedOrLeft(w)).toEqual([])
+})
+
+test('a run whose skill never starts ends after 5 minutes', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(5 * 60_000 + 100)
+  expect(await isRunning($)).toBe(false)
+})
+
+test('when the note is gone, the message does not say that it is saved', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await savedRun($, w)
+  w.remove(NAME)
+  await press($, 'cancel')
+  expect(w.toasts.at(-1)).toContain('Nothing was cleared')
+  expect(w.toasts.at(-1)).not.toContain('saved')
+})

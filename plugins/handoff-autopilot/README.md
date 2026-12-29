@@ -31,11 +31,11 @@ This also installs `handoff`. It needs Claude Code 2.1.339 or later.
 - **A bar** from 80% of the auto-compact point, with *Handoff & clear*, *Handoff & exit* and *Snooze*.
 - **A message** at 92%.
 
-**A run clears or leaves only with its own note:** one that this session's handoff skill saved during the run, and that is still open right before the command. The run ends, and nothing is cleared, when:
+**A run clears or leaves only with a new note.** During the run, a Bash command in this session has to call the handoff skill's save and print the note's path. The note has to be in the project's note folder, with a time in its name that is not before that command. Right before `/clear` or `/exit`, it still has to be open and marked as written by the skill. The run ends, and nothing is cleared, when:
 
-- you press *Cancel* or Esc, or clear the conversation yourself
+- you press *Cancel* or Esc, send a message, or clear the conversation yourself
 - a new turn begins after the note was checked
-- the skill saves no note within three turns, or within 5 minutes after Claude stopped working
+- there is no note after three turns, or after 5 minutes in which no turn ran. A single turn may take longer, up to about an hour
 - the plugin is reloaded, a command fails, or the handoff plugin is missing or does not fit
 
 A message says why, and where the note is if there is one.
@@ -66,7 +66,7 @@ Change them in `/config`.
 | `alwaysOffer` | on | Keep the small row with the two buttons at any context size |
 | `titleFromNote` | on | After a handoff and `/clear`, name the new session after the note |
 | `exitGuard` | on | Hold the first `/exit` when this session has no open note |
-| `noteWaitMin` | 5 | Minutes to wait for the note after Claude stopped working |
+| `noteWaitMin` | 5 | Minutes to wait for the note while no turn runs |
 | `preCompactWatch` | on | Save a note before a compaction (one extra model request) |
 | `preNoteLeadTokens` | 45000 | How many tokens before the auto-compact point. Shortened when the window is small |
 | `preNoteTimeoutSec` | 60 | Give up on one try after this many seconds |

@@ -17,6 +17,7 @@ import {
   idleSettingFrom,
   isIdleCompaction,
   isKnownRead,
+  isNewNote,
   isOpenNote,
   isSkillNote,
   kTokens,
@@ -54,6 +55,8 @@ const MAX_WAIT_TURNS = 3
 const DEADLINE_RECHECK_MS = 30_000
 /** A turn may hold a run this long past its deadline: one that never reports its end must not hold it forever. */
 const TURN_CEILING_MS = 60 * 60_000
+/** Where a message comes from that a person may have written. The run's own skill command comes from `plugin`. */
+const PERSON = new Set(['composer', 'bridge', 'sdk', 'slack-ping', 'channel', 'auto-continuation', 'unclassified'])
 const EXIT_REARM_MS = 60_000
 /** What the compaction hook keeps of its own time budget when it waits on a fork another hook started. */
 const BUDGET_MARGIN_MS = 3_000
@@ -115,8 +118,8 @@ let lastIdleSkip: IdleSkip | undefined
 let runCount = 0
 /** The deadline of the run in progress. */
 let noteTimer: Timer | null = null
-/** A main turn is running: nothing is cleared, and a run's deadline waits for the turn's end. */
-let turnRunning = false
+/** The id of the main turn that runs: nothing is cleared meanwhile, and a run's deadline waits for the turn's end. */
+let runningTurn: string | undefined
 /** When the last main turn began: a note saved since then covers it. */
 let mainTurnStartedAt: number | undefined
 type PointReading = CompactPoint & { model?: string; ms: number; readAt: number; why: PointRead; provisional: boolean }
@@ -240,7 +243,8 @@ async function endFlow($: Engine, id: string, stage: string, why: string) {
   cancelNoteDeadline()
   pendingClear = null
   await trace($, id, stage, stage === 'cancel', { why, path })
-  $.ui.toast(`handoff-autopilot: ${why}. Nothing was cleared.${path === undefined ? '' : ` The note is saved at ${path}; type /${after} yourself to go on.`}`, { timeoutMs: 8_000 })
+  const hasNote = path !== undefined && (await readNote($, path)) !== ''
+  $.ui.toast(`handoff-autopilot: ${why}. Nothing was cleared.${!hasNote ? '' : ` The note is saved at ${path}; type /${after} yourself to go on.`}`, { timeoutMs: 8_000 })
   await refreshStatus($)
 }
 
@@ -258,7 +262,7 @@ async function skillNoteTitle($: Engine, path: string): Promise<string | undefin
 
 /** Can Claude Code run a command at once? Not during a turn, a background agent or an open dialog. */
 async function isIdle($: Engine): Promise<boolean> {
-  if (turnRunning) return false
+  if (runningTurn !== undefined) return false
   const info = await $.session.info().catch(() => undefined)
   return (info?.state?.status ?? 'idle') === 'idle'
 }
@@ -269,7 +273,7 @@ async function mayFinish($: Engine, flow: HandoffFlow): Promise<boolean> {
   if (title === undefined) await endFlow($, flow.id, 'recheck', 'the note is no longer an open note')
   // Reading took time: only what is true now counts, and nothing is awaited between this and the command.
   const isOn = (await read($, flowAtom))?.id === flow.id
-  if (isOn && !turnRunning) return true
+  if (isOn && runningTurn === undefined) return true
   await endFlow($, flow.id, 'recheck', 'a new turn began first')
   return false
 }
@@ -316,7 +320,7 @@ async function startFlow($: Engine, after: HandoffAfter): Promise<string> {
   }
   const { command, loadedText } = asked.info
   const cmd = command.replace(/^\//, '')
-  const flow: HandoffFlow = { id, after, phase: 'writing', loadedText, turnsWaited: 0, deadlineAt: now + 3 * cfg.noteWaitMs }
+  const flow: HandoffFlow = { id, after, phase: 'writing', loadedText, turnsWaited: 0, deadlineAt: now + cfg.noteWaitMs }
   // Two quick presses can both get here: only the first starts a run.
   let isMine = false
   await update($, flowAtom, cur => {
@@ -342,7 +346,7 @@ async function finish($: Engine, id: string, title: string) {
   const flow = await changeFlow($, id, 'writing', { phase: 'finishing', deadlineAt: (await $.clock.now()) + cfg.noteWaitMs })
   if (flow?.path === undefined) return
   // One that began before this change of phase did not see a run to end.
-  if (turnRunning) return endFlow($, id, 'new-turn', 'a new turn began first')
+  if (runningTurn !== undefined) return endFlow($, id, 'new-turn', 'a new turn began first')
   await armNoteDeadline($, flow)
   $.ui.status(`handoff: ${title} · saved · ${flow.after}…`)
   if (flow.after === 'exit') await runCommand($, id, 'rename', title)
@@ -375,7 +379,7 @@ async function noteDeadline($: Engine, id: string) {
   noteTimer = null
   const flow = await read($, flowAtom)
   if (flow?.id !== id) return
-  if (flow.phase === 'writing' && turnRunning && (await $.clock.now()) - flow.deadlineAt < TURN_CEILING_MS) {
+  if (flow.phase === 'writing' && runningTurn !== undefined && (await $.clock.now()) - flow.deadlineAt < TURN_CEILING_MS) {
     noteTimer = $.clock.after(DEADLINE_RECHECK_MS, () => void noteDeadline($, id))
     return
   }
@@ -511,7 +515,7 @@ async function afterCompact($: Engine, trigger: string, result: SessionCompacted
     pointReadAt: knownPoint && new Date(knownPoint.readAt).toISOString(),
     reused: result.usage === undefined,
     nextMs,
-    turnRunning,
+    turnRunning: runningTurn !== undefined,
     lastSteps: steps,
     idle,
     noteWritten: pre.notedEpoch === pre.epoch,
@@ -625,7 +629,7 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
   const flowActive = (await read($, flowAtom)) !== null
   // An open note this session saved (the skill's or an automatic one) since the turn that made the last request began
   // already covers this stretch: mid-turn that is the running turn, else the last one.
-  const lastTurn = turnRunning ? mainTurnStartedAt : (await readIdle($))?.turnStartedAt
+  const lastTurn = runningTurn !== undefined ? mainTurnStartedAt : (await readIdle($))?.turnStartedAt
   const since = Math.max(s.epochStartedAt, lastTurn ?? 0)
   let skip = preNoteSkip(s, kind, { watch: cfg.preCompactWatch, threshold, flowActive })
   if (!skip && (await hasOwnNote($, since))) skip = 'already-handed-off'
@@ -704,7 +708,7 @@ async function checkPreNoteGate($: Engine, tokens: number | undefined) {
  * automatic compaction is treated as a full one.
  */
 async function isIdleNow($: Engine): Promise<boolean> {
-  if (!cfg.idleWatch || turnRunning) return false
+  if (!cfg.idleWatch || runningTurn !== undefined) return false
   const state = await readIdle($)
   if (!state) return false
   return isIdleCompaction(await $.clock.now(), state.lastRequestAt, await readIdleSetting($))
@@ -936,7 +940,7 @@ export const register: Register = (on, options) => {
   on('turn.start', async ($, e, next) => {
     // Subagents' turns start here too, and would never clear this: their turn.complete returns early.
     if (e.agentId === undefined) {
-      turnRunning = true
+      runningTurn = e.turnId
       mainTurnStartedAt = await $.clock.now()
       // Where the hook after a /clear is skipped, nobody took the record: the new conversation has begun without it.
       pendingClear = null
@@ -965,7 +969,8 @@ export const register: Register = (on, options) => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     if (e.agentId !== undefined) return done
-    turnRunning = false
+    // The next turn may have begun already.
+    if (runningTurn === e.turnId) runningTurn = undefined
     // First, so that no failure below strands the run.
     await advanceFlow($, e.isAborted)
     await gauge($)
@@ -979,10 +984,13 @@ export const register: Register = (on, options) => {
   // The skill's own save says which note is this session's, and this run's if one was waiting when it began.
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const flow = await read($, flowAtom)
+    const since = await $.clock.now()
     const r = await next(e)
     if (r.deny !== undefined || r.isError || r.result?.interrupted) return r
     const path = savedNotePath(e.command, String(r.result?.stdout ?? ''))
     if (path === undefined) return r
+    const asked = await askHandoff($)
+    if ('why' in asked || !isNewNote(path, asked.info.folders, since)) return r
     await rememberNote($, path)
     if (flow) await changeFlow($, flow.id, 'writing', { path })
     return r
@@ -990,6 +998,12 @@ export const register: Register = (on, options) => {
 
   on('session.stop', async ($, e, next) => {
     await endAnyFlow($, 'stopped', 'stopped')
+    return next(e)
+  })
+
+  // Heard at Enter, also when it only joins the running turn. The note cannot tell of it, so the person decides.
+  on('prompt.submit', async ($, e, next) => {
+    if (PERSON.has(e.origin.kind)) await endAnyFlow($, 'message', 'you sent a message')
     return next(e)
   })
 

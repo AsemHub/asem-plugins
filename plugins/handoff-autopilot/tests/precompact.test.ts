@@ -637,7 +637,7 @@ test('steps do not start the handoff plugin\'s script, only a note does', withHa
   expect(w.asked).toEqual(['info', 'save'])
 })
 
-test('a note this session saved in the turn covers its further steps, without starting the script', withHandoff(), async ($, on) => {
+test('a note this session saved in the turn covers its further steps, which ask the handoff plugin nothing', withHandoff(), async ($, on) => {
   const w = world(on)
   await begin($, w)
   await $.turn.start({ text: 'save state', turnId: 't1' })
@@ -646,7 +646,8 @@ test('a note this session saved in the turn covers its further steps, without st
     await step($, w, t, 't1')
     await w.clock.settle()
   }
-  expect(w.asked).toEqual([])
+  // Once, to check the saved note's folder.
+  expect(w.asked).toEqual(['info'])
   expect(w.forks()).toBe(0)
 })
 
