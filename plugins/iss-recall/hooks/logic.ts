@@ -53,7 +53,7 @@ export const isDistinctive = (raw: string): boolean =>
   !/^[a-z]\.[a-z]$/i.test(raw) &&
   (/[_.$]/.test(raw) || (/\d/.test(raw) && /[a-z]/i.test(raw)) || /[a-z][A-Z]/.test(raw))
 
-// An entry's cross-references (ISS-031) say nothing about the failure.
+// An entry's references to other entries (ISS-004) say nothing about the failure.
 const keep = (t: string) => !STOP.has(t) && !NUMERICISH.test(t) && !/^iss-\d+$/.test(t)
 
 /** Lowercased content tokens; a compound (`claude-code.d.ts`) also yields its parts. */
