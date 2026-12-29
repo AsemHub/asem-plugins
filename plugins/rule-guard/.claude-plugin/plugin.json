@@ -1,0 +1,20 @@
+{
+  "name": "rule-guard",
+  "displayName": "Rule Guard",
+  "version": "1.0.0",
+  "description": "Blocks edits on protected branches, notes commits that touch many files, and reminds Claude to check the result after it changes something outside your machine.",
+  "author": { "name": "Asem Alakabani", "url": "https://github.com/AsemHub" },
+  "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/rule-guard",
+  "repository": "https://github.com/AsemHub/asem-plugins",
+  "license": "MIT",
+  "keywords": ["git", "branches", "commits", "guardrails"],
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "protectedBranches": { "type": "string", "title": "Protected branches", "description": "Branches on which Claude's file edits are blocked, separated by spaces. Empty turns the block off.", "default": "main master" },
+    "trunkRepos": { "type": "string", "title": "Repositories without the block", "description": "Repositories where you work directly on a protected branch: folder names (my-notes) or paths (~/code/my-notes), separated by spaces. A worktree counts as its main repository.", "default": "" },
+    "allowedFiles": { "type": "string", "title": "Files that may always be edited", "description": "File names or path endings that are never blocked, separated by spaces, for example: CHANGELOG.md docs/notes.md", "default": "" },
+    "commitWarnAt": { "type": "number", "title": "Note for commits above (files)", "description": "A commit that touches more files than this gets a short note.", "default": 10 },
+    "commitStrongAt": { "type": "number", "title": "Stronger note for commits above (files)", "description": "A commit that touches more files than this gets a note that suggests splitting it.", "default": 20 },
+    "editReminder": { "type": "string", "title": "Reminder after editing source files", "description": "Your own text, given to Claude once per source file and session after an edit. Empty means no reminder.", "default": "" }
+  }
+}
