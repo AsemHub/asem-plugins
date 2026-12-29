@@ -1,0 +1,12 @@
+# Local Claude Code settings
+.claude/
+
+# Type declarations Claude Code writes beside a plugin it loads from a folder
+**/.claude-plugin/types/
+
+# Local tooling
+node_modules/
+.typecheck/
+
+.DS_Store
+*.log
