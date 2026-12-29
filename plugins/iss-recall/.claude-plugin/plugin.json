@@ -7,6 +7,7 @@
   "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/iss-recall",
   "repository": "https://github.com/AsemHub/asem-plugins",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.287" },
   "keywords": ["debugging", "known-issues", "errors", "documentation"],
   "userConfig": {
     "minShared": { "type": "number", "title": "Shared words (minimum)", "description": "How many different words an error must share with an entry. At least one of them must look like a name from code, such as a function, file or error code.", "default": 3 },

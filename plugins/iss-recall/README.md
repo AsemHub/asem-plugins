@@ -72,9 +72,10 @@ Change them in `/config`.
 - The Symptom's first line is passed to Claude. In a repository you don't trust, treat that file like any other text in it.
 - The last 200 decisions are kept on your machine, with the first characters of errors that did not match.
 
-## Tested
+## Requirements and tests
 
-Automated tests on Linux with Claude Code 2.1.358. macOS and Windows are not tested.
+Needs Claude Code 2.1.287 or later, the first version with mods (plugins that run code inside Claude Code). The automated
+tests pass on Linux with 2.1.287, 2.1.323 and 2.1.358. macOS and Windows are not tested.
 
 ## License
 

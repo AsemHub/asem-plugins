@@ -7,6 +7,7 @@
   "homepage": "https://github.com/AsemHub/asem-plugins/tree/main/plugins/rule-guard",
   "repository": "https://github.com/AsemHub/asem-plugins",
   "license": "MIT",
+  "engines": { "claude-code": ">=2.1.287" },
   "keywords": ["git", "branches", "commits", "guardrails"],
   "types": "./types/index.d.ts",
   "userConfig": {

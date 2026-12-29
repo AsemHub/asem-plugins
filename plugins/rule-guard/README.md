@@ -57,9 +57,10 @@ Lists are separated by spaces, so names with spaces can't be listed.
 - It needs git 2.31 or later.
 - The last 200 decisions are kept on your machine, with file paths and branch names.
 
-## Tested
+## Requirements and tests
 
-Automated tests on Linux with Claude Code 2.1.358. macOS and Windows are not tested.
+Needs Claude Code 2.1.287 or later, the first version with mods (plugins that run code inside Claude Code). The automated
+tests pass on Linux with 2.1.287, 2.1.323 and 2.1.358. macOS and Windows are not tested.
 
 ## License
 
