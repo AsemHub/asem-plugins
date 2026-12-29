@@ -84,6 +84,18 @@ ok 'after done nothing is loaded, not even an older open note' same "$(load "$p"
 ok 'done keeps the text' has "$(cat "$third")" third
 rm "$second"
 
+p=$tmp/parallel
+mkdir "$p"
+for i in 1 2 3 4 5 6; do
+  echo "text $i" | handoff save --auto "$p" same >"$tmp/path$i" &
+done
+wait
+ok 'six saves at once keep six notes' same "$(cat "$base$p"/*.md | grep -c '^text [1-6]$')" 6
+ok 'each under a name of its own' same "$(cat "$tmp"/path[1-6] | sort -u | wc -l | tr -d ' ')" 6
+ok 'each in a second of its own' same "$(cd "$base$p" && ls | cut -c 1-15 | sort -u | wc -l | tr -d ' ')" 6
+ok 'and leave nothing else behind' same "$(ls -A "$base$p" | wc -l | tr -d ' ')" 6
+
+p="$tmp/my project"
 auto=$(echo body | handoff save --auto "$p")
 ok 'an automatic note says so' has "$(cat "$auto")" 'written-by: auto'
 ok 'a note without a slug has a name' has "$auto" '-note.md'
@@ -131,7 +143,18 @@ note "$tmp/elsewhere" "$today-000000" open
 ln -s "$tmp/elsewhere/$today-000000-n.md" "$base$tmp/linked/$today-000001-n.md"
 ok 'nor a note that is a link' same "$(load "$tmp/linked")" ''
 
+# Git started by the script must look at this project and run none of its programs.
 p=$tmp/opted-in
+ok 'a GIT_DIR from outside is ignored' has "$(GIT_DIR=$evil/.git load "$p")" "$file"
+index=$(GIT_INDEX_FILE=$tmp/no-index load "$tmp/clone")
+ok 'a GIT_INDEX_FILE from outside does not hide tracked notes' same "$index" ''
+printf '#!/bin/sh\ntouch "%s/fsmonitor-ran"\n' "$tmp" >"$tmp/fsmonitor"
+chmod +x "$tmp/fsmonitor"
+git -C "$p" config core.fsmonitor "$tmp/fsmonitor"
+load "$p" >/dev/null
+ok 'a file watcher set by the repository is not started' [ ! -e "$tmp/fsmonitor-ran" ]
+git -C "$p" config --unset core.fsmonitor
+
 git -C "$p" worktree add -q "$tmp/tree" 2>/dev/null
 ok 'a git worktree has its own notes' same "$(load "$tmp/tree")" ''
 ok 'and saves to its own folder' has "$(echo x | handoff save "$tmp/tree")" "$base$tmp/tree/"
@@ -166,6 +189,10 @@ ok 'a broken max_age_days means 14' has "$(CLAUDE_PLUGIN_OPTION_MAX_AGE_DAYS=x a
 echo hello >"$base$p/README.md"
 printf -- '---\r\nstatus: open\r\n---\r\ntext\r\n' >"$base$p/20280302-000001-crlf.md"
 ok 'other files are ignored, CRLF is fine' has "$(at_fixed_date handoff load "$p")" '-crlf.md'
+printf -- '---\r\nstatus: open\r\n---\r\nstatus: the build is red\r\n' >"$base$p/20280302-000001-crlf.md"
+at_fixed_date handoff done "$p" >/dev/null
+ok 'done works with CRLF' same "$(at_fixed_date handoff load "$p")" ''
+ok 'and changes only the front matter' has "$(cat "$base$p/20280302-000001-crlf.md")" 'status: the build is red'
 
 # --- size ---
 p=$tmp/size
@@ -190,23 +217,67 @@ done
 # Built from parts, so that secret scanners do not trip over this file.
 p=$tmp/secrets
 mkdir "$p"
+redacted() { # redacted: what is saved of the text on stdin
+  rm -rf "${base:?}$p"
+  cat "$(handoff save "$p" 2>"$tmp/err")" | sed '1,/^written-by/d;/^---$/d'
+}
 gh=ghp_$(printf '%036d' 0) aws=AKIA$(printf '%016d' 0) ant=sk-$(printf 'ant-%030d' 0)
-file=$(handoff save "$p" 2>"$tmp/err" <<END
-keep-this ask-me-something-about-long-names $gh ($aws) KEY=$ant
-postgres://app:hunter2@db/x
------BEGIN RSA PRIVATE KEY-----
-MIIabc
------END RSA PRIVATE KEY-----
-after
+pat=github_pat_$(printf '%030d' 0)
+text=$(redacted <<END
+keep-this ask-me-something-about-long-names $gh ($aws) KEY=$ant $pat
+postgres://app:hunter2@db/x redis://:hunter3@cache amqp://u:hun/ter4@mq
+see http://localhost:3000/@vite/client and ssh://git@example.com:22/x
 END
 )
-text=$(cat "$file")
-for secret in "$gh" "$aws" "$ant" hunter2 MIIabc; do
+for secret in "$gh" "$aws" "$ant" "$pat" hunter2 hunter3 ter4; do
   ok "removed: $secret" lacks "$text" "$secret"
 done
 ok 'normal text stays' has "$text" 'keep-this ask-me-something-about-long-names [removed: secret]'
-ok 'text after a key stays' has "$text" after
+ok 'URLs without a password stay' has "$text" 'http://localhost:3000/@vite/client and ssh://git@example.com:22/x'
 ok 'the user is told' has "$(cat "$tmp/err")" 'looked like a secret was removed'
+
+begin="-----BEGIN RSA PRIVATE" end="-----END RSA PRIVATE"
+begin="$begin KEY-----" end="$end KEY-----"
+line=MIIEow$(printf '%058d' 0) last=Zm9vYmFy
+mention="The file starts with \`$begin\` and is refused.
+
+## Next step
+Convert the key, see commit 0123456789abcdef0123456789abcdef01234567.
+- Rerun"
+ok 'a sentence about private keys changes nothing' same "$(printf '%s\n' "$mention" | redacted)" "
+$mention"
+ok 'and gives no warning' same "$(cat "$tmp/err")" ''
+no_key() { # no_key <name> <text>: the key is gone, the text around it is not
+  text=$(printf 'before\n%s\n\nRerun\n\n## Next step\nafter\n' "$2" | redacted)
+  ok "$1: long lines removed" lacks "$text" 00000000
+  ok "$1: last line removed" lacks "$text" "$last"
+  ok "$1: text before stays" has "$text" before
+  ok "$1: text after stays" has "$text" 'Rerun
+
+## Next step
+after'
+}
+no_key 'a key' "$begin
+$line
+$line
+$last
+$end"
+no_key 'a key without its end' "$begin
+$line
+$line
+$last"
+no_key 'an encrypted key' "$begin
+Proc-Type: 4,ENCRYPTED
+
+$line
+$last
+$end"
+no_key 'a quoted key' "> $begin
+> $line
+> $last
+> $end"
+no_key 'a key in one line' "KEY=\"$begin\\n$line\\n$last\\n$end\\n\""
+no_key 'a key in one line without its end' "KEY=$begin\\n$line\\n$last"
 
 # --- failures ---
 quiet() { # quiet <command...>: no output at all and exit code 0
@@ -215,12 +286,13 @@ quiet() { # quiet <command...>: no output at all and exit code 0
 ok 'load: project folder is gone' quiet handoff load "$tmp/nowhere"
 ok 'load: no home' quiet env -u HOME -u CLAUDE_CONFIG_DIR "$shell" "$plugin/scripts/handoff.sh" load "$tmp/plain"
 ok 'load: no tools at all' quiet env PATH=/nonexistent "$(command -v "$shell")" "$plugin/scripts/handoff.sh" load "$tmp/plain"
+file=$(echo x | handoff save "$p")
 chmod 000 "$file"
 [ -r "$file" ] || ok 'load: unreadable note' quiet handoff load "$p"
 ok 'an empty note is refused' not handoff save "$p" </dev/null 2>/dev/null
 ok 'done without a note fails' not handoff done "$tmp/age/.." 2>/dev/null
 mkdir "$tmp/nogit"
-for tool in date tr sed cut cat head wc mktemp mkdir mv rm sleep; do ln -s "$(command -v $tool)" "$tmp/nogit/$tool"; done
+for tool in date tr sed awk cut cat head wc mktemp mkdir mv rm rmdir sleep; do ln -s "$(command -v $tool)" "$tmp/nogit/$tool"; done
 shell_path=$(command -v "$shell")
 full_path=$PATH
 PATH=$tmp/nogit

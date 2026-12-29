@@ -1,7 +1,7 @@
 // Offers the contract to other mods as `$.handoff` (see CONTRACT.md). It only
 // passes calls on to handoff.sh, so the rules exist once. Loading notes is not
-// done here: a user's mod may not add context on a company login, while the
-// command hook in hooks.json may.
+// done here: on company logins a user's mod hook on classic.SessionStart is
+// skipped by default, while the command hook in hooks.json runs.
 import type { EngineInterface, Register } from 'claude-code';
 import type { Handoff } from '../types/index';
 

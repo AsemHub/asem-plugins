@@ -143,13 +143,73 @@ $text
 END
 }
 
-# A safety net for well-known token shapes, not a guarantee.
+# A safety net for well-known secret shapes, not a guarantee.
 redact() {
-  sed -E \
-    -e 's/-----BEGIN [A-Z ]*PRIVATE KEY.*-----END [A-Z ]*PRIVATE KEY-----/[removed: private key]/g' \
-    -e '/-----BEGIN [A-Z ]*PRIVATE KEY/,/-----END [A-Z ]*PRIVATE KEY/s/.*/[removed: private key]/' \
+  redact_keys | sed -E \
     -e 's/(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[a-z]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)/\1[removed: secret]/g' \
-    -e 's#(://[^/:@[:space:]]+):[^/@[:space:]]+@#\1:[removed: secret]@#g'
+    -e 's#(://[^/:@[:space:]]*):([^/[:space:]]+|[0-9]*[^0-9/?\#@[:space:]][^@[:space:]]*)@#\1:[removed: secret]@#g'
+}
+
+# Removes what follows the BEGIN line of a private key for as long as it looks
+# like a key. Going by the END line instead would delete the rest of a note that
+# only mentions a BEGIN line, or that holds a key without its end.
+redact_keys() {
+  awk '
+    # The length of the longest run of base64 characters
+    function longest(s, max) {
+      max = 0
+      while (match(s, /[A-Za-z0-9+\/=]+/)) {
+        if (RLENGTH > max) max = RLENGTH
+        s = substr(s, RSTART + RLENGTH)
+      }
+      return max
+    }
+    BEGIN { removed = "[removed: private key]" }
+    match($0, /-----BEGIN [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----/) {
+      in_key = 1
+      seen = gap = 0
+      head = substr($0, 1, RSTART + RLENGTH - 1)
+      rest = substr($0, RSTART + RLENGTH)
+      # A key in one line, with "\n" or nothing between its parts
+      if (rest ~ /^[\\A-Za-z0-9+\/=]/ || longest(rest) >= 40) {
+        tail = ""
+        if (match(rest, /-----END [A-Z0-9 ]*PRIVATE KEY/)) {
+          tail = substr(rest, RSTART)
+          in_key = 0
+        }
+        rest = removed tail
+        seen = 1
+      }
+      print head rest
+      next
+    }
+    in_key && /-----END [A-Z0-9 ]*PRIVATE KEY/ {
+      in_key = 0
+      if (longest(substr($0, 1, index($0, "-----END") - 1)) > 0) sub(/^.*-----END/, removed "-----END")
+    }
+    in_key && /^[^A-Za-z0-9]*(Proc-Type|DEK-Info|Version|Comment): / {
+      print
+      next
+    }
+    in_key {
+      text = $0
+      gsub(/^[^A-Za-z0-9+\/=]+|[^A-Za-z0-9+\/=]+$/, "", text)
+      if (text == "") {
+        gap = 1
+        print
+        next
+      }
+      alone = text !~ /[^A-Za-z0-9+\/=]/
+      if (longest(text) >= 60 || (alone && length(text) >= 24 && text ~ /[0-9+=]/) || (alone && seen && !gap)) {
+        if (!seen) print removed
+        seen = 1
+        gap = 0
+        next
+      }
+      in_key = 0
+    }
+    { print }
+  '
 }
 
 save() {
@@ -171,7 +231,8 @@ save() {
   folder=${project_dir:-$user_dir}
   [ -n "$folder" ] || fail 'neither CLAUDE_CONFIG_DIR nor HOME is set'
   mkdir -p "$folder" && draft=$(mktemp "$folder/.draft.XXXXXX") || fail "cannot write to $folder"
-  trap 'rm -f "$draft"' EXIT
+  claim=
+  trap 'rm -f "$draft"; [ -z "$claim" ] || rmdir "$claim"' EXIT
   trap 'exit 1' HUP INT TERM
 
   {
@@ -188,15 +249,26 @@ save() {
     fail "the note has $size bytes and the limit is $MAX_BYTES; nothing was saved. Shorten it and save again."
   fi
 
-  # One note per second and folder, so that names always sort by age.
+  # One note per second and folder, so that names always sort by age. mkdir is
+  # atomic everywhere, and a claim left by a crash only blocks its own second.
+  tries=0
   while :; do
     stamp=$(date -u +%Y%m%d-%H%M%S)
-    set -- "$folder/$stamp"-*
-    [ -e "$1" ] || break
+    if mkdir "$folder/.claim-$stamp" 2>/dev/null; then
+      claim=$folder/.claim-$stamp
+      set -- "$folder/$stamp"-*
+      [ -e "$1" ] || break
+      rmdir "$claim"
+      claim=
+    fi
+    tries=$((tries + 1))
+    [ "$tries" -lt 20 ] || fail "cannot get a free file name in $folder"
     sleep 1
   done
   file=$folder/$stamp-${slug:-note}.md
   mv "$draft" "$file" || fail "cannot write to $folder"
+  rmdir "$claim"
+  claim=
   if [ "$raw" != "$body" ]; then
     echo 'handoff: text that looked like a secret was removed from the note' >&2
   fi
@@ -210,7 +282,8 @@ finish() {
   [ -n "$note" ] || fail 'this project has no handoff note'
   draft=$(mktemp "${note%/*}/.draft.XXXXXX") || fail "cannot write to ${note%/*}"
   trap 'rm -f "$draft"' EXIT
-  sed '2,/^---$/s/^status:.*/status: done/' "$note" >"$draft" && mv "$draft" "$note" ||
+  cr=$(printf '\r')
+  sed "2,/^---$cr*\$/s/^status:[^$cr]*/status: done/" "$note" >"$draft" && mv "$draft" "$note" ||
     fail "cannot write $note"
   printf '%s\n' "$note"
 }

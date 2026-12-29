@@ -79,7 +79,7 @@ Claude is told which file the note came from, how old it is, and that it is back
 ## Trust
 
 - **Cloned repositories.** A cloned repository could contain a note written by a stranger. Files that git tracks are never loaded, and neither are links or a `.handoffs` folder outside a git repository. One gap: if you unpack an archive that includes a `.git` folder, git cannot tell its files from yours.
-- **Secrets.** The skill tells Claude to keep secrets out. The script also removes text in the form of well-known tokens, private keys and passwords in URLs. That is a safety net, not a guarantee, so do not share notes without reading them. Notes can be read only by your user account.
+- **Secrets.** The skill tells Claude to keep secrets out. The script also removes text in the form of well-known tokens, private keys, and most passwords in URLs. That is a safety net, not a guarantee: it misses secrets in other forms, so do not share notes without reading them. Notes can be read only by your user account.
 - **Permissions.** The skill allows Claude to run one command without asking: this plugin's own [scripts/handoff.sh](scripts/handoff.sh). Everything the plugin does to your files is in that script.
 
 ## Settings
@@ -88,7 +88,7 @@ Claude is told which file the note came from, how old it is, and that it is back
 | :- | :- | :- |
 | `max_age_days` | 14 | Older notes are not loaded. `0` turns automatic loading off |
 
-Change it in `/config`, or with `/plugin configure`.
+Change it in `/config`, or with `/plugin configure handoff@<marketplace>`. `/plugin` shows the marketplace's name.
 
 ## Limits
 
@@ -112,7 +112,7 @@ It needs Claude Code 2.1.287 or later. Tested on one Linux machine, with bash 5 
 
 - The automated tests in `tests/`. The test of the small mod also passes with 2.1.287.
 - Real Claude Code processes, run without a terminal (`-p`) and with a stand-in for the model. A note is saved without a permission prompt in the permission modes `default`, `acceptEdits` and `dontAsk`. It is loaded in a new session and after `/clear`, but not again when a session is resumed or forked. Another mod can read the contract and save a note.
-- Speed: loading takes about 20 ms with 500 notes in the folder and 25 ms with 5,000.
+- Speed: loading takes a few hundredths of a second, also with thousands of notes in the folder.
 
 Not tested: how good the notes of a real model are, the interactive terminal, `/cd`, compaction, auto mode, the sandbox, a Team or Enterprise login, macOS, Windows, and shells other than bash. The script is written for macOS's bash 3.2 and BSD tools. On Windows it should need Git Bash; without it, no note is loaded and the skill cannot save.
 
@@ -127,7 +127,7 @@ claude plugin test .   # the small mod for other plugins; needs Claude Code, no 
 
 Other plugins can find, read and write notes through a small, versioned interface: [CONTRACT.md](CONTRACT.md).
 
-Loading is a plain `SessionStart` command hook and not a mod, because Claude Code does not let a user's mod add context on Team and Enterprise logins. The mod in `hooks/register.ts` only gives other plugins that interface.
+Loading is a plain `SessionStart` command hook and not a mod, because on Team and Enterprise logins, and on machines with managed settings, Claude Code by default [skips a user's mod hooks](https://code.claude.com/docs/en/plugins/mods/admin) on `classic.SessionStart`, the mod event for this. The mod in `hooks/register.ts` only gives other plugins that interface.
 
 ## License
 
