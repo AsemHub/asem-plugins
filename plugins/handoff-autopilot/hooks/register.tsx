@@ -143,6 +143,8 @@ let noHandoffIn: number | undefined
 /** The /clear this plugin queued, until the new conversation has it. The module lives on through a /clear. */
 let pendingClear: PendingClear | null = null
 
+// Claude Code shows the plugin's name with every toast, status text and command answer: the texts here leave it out.
+
 // ---- tracing: the last rows in the plugin store, shown by /handoff-autopilot
 
 /** Trace writes go one at a time: each reads, then writes, so two at once would lose a row. */
@@ -244,7 +246,7 @@ async function endFlow($: Engine, id: string, stage: string, why: string) {
   pendingClear = null
   await trace($, id, stage, stage === 'cancel', { why, path })
   const hasNote = path !== undefined && (await readNote($, path)) !== ''
-  $.ui.toast(`handoff-autopilot: ${why}. Nothing was cleared.${!hasNote ? '' : ` The note is saved at ${path}; type /${after} yourself to go on.`}`, { timeoutMs: 8_000 })
+  $.ui.toast(`${why.charAt(0).toUpperCase()}${why.slice(1)}. Nothing was cleared.${!hasNote ? '' : ` The note is saved at ${path}; type /${after} yourself to go on.`}`, { timeoutMs: 8_000 })
   await refreshStatus($)
 }
 
@@ -330,7 +332,7 @@ async function startFlow($: Engine, after: HandoffAfter): Promise<string> {
   if (!isMine) return 'A handoff run is already in progress.'
   await armNoteDeadline($, flow)
   await trace($, id, 'start', true, { after, cmd })
-  $.ui.status('handoff: writing note…')
+  $.ui.status('writing the handoff note…')
   // A pre-compact fork already out finishes first: two notes are not written at once.
   void Promise.resolve(preNoteRun).then(() => runCommand($, id, cmd))
   return `Writing the handoff note via /${cmd}; /${after} follows once the note is verified on disk.`
@@ -348,7 +350,7 @@ async function finish($: Engine, id: string, title: string) {
   // One that began before this change of phase did not see a run to end.
   if (runningTurn !== undefined) return endFlow($, id, 'new-turn', 'a new turn began first')
   await armNoteDeadline($, flow)
-  $.ui.status(`handoff: ${title} · saved · ${flow.after}…`)
+  $.ui.status(`${title} · note saved · ${flow.after}…`)
   if (flow.after === 'exit') await runCommand($, id, 'rename', title)
   else pendingClear = { id, path: flow.path, title, loadedText: flow.loadedText }
   await runCommand($, id, flow.after)
@@ -659,7 +661,7 @@ async function gateAndFork($: Engine, kind: PreNoteKind): Promise<PreNoteOutcome
     gateAt: threshold === undefined ? undefined : preNoteAt(threshold, cfg.preNoteLeadTokens, s.baselineTokens),
     failures: s.failures,
   })
-  if (!flowActive) $.ui.status('handoff: writing a note before auto-compact…')
+  if (!flowActive) $.ui.status('writing a handoff note before auto-compact…')
   // $.model.fork takes no timeout, so a timer aborts it. That reads `aborted`, as Esc's abort does,
   // so the timer says which it was. Both count as a failed try: each has cost a request.
   const stop = new AbortController()
@@ -870,7 +872,7 @@ async function writeForkNote($: Engine, kind: ForkKind, id: string, now: number,
   const ms = (await $.clock.now()) - now
   if (!r.isAnswered) {
     await trace($, id, `${kind}-fork`, false, { ms, reason: r.reason })
-    $.ui.toast(`handoff-autopilot: ${label.toLowerCase()} note not written; the model request ended with: ${r.reason}.`, { timeoutMs: 8_000 })
+    $.ui.toast(`${label} note not written: the model request ended with ${r.reason}.`, { timeoutMs: 8_000 })
     return { ok: false, why: 'fork', reason: r.reason }
   }
   const u = r.usage
@@ -879,13 +881,13 @@ async function writeForkNote($: Engine, kind: ForkKind, id: string, now: number,
   const body = noteBodyOf(r.text, info.template)
   if (!body) {
     await trace($, id, `${kind}-parse`, false, { bytes: r.text.length, head: r.text.slice(0, 120) })
-    $.ui.toast(`handoff-autopilot: asked for the ${label.toLowerCase()} note, the model did not return a note; nothing written.`, { timeoutMs: 8_000 })
+    $.ui.toast(`${label} note not written: the model did not return a note.`, { timeoutMs: 8_000 })
     return { ok: false, why: 'parse' }
   }
   const saved = await $.handoff.save({ body, slug: headingOf(body) ?? kind }).catch((err: unknown) => ({ error: err instanceof Error ? err.message : String(err) }))
   if ('error' in saved) {
     await trace($, id, `${kind}-save`, false, saved)
-    $.ui.toast(`handoff-autopilot: the ${label.toLowerCase()} note could not be saved: ${saved.error}`, { timeoutMs: 10_000 })
+    $.ui.toast(`${label} note could not be saved: ${saved.error}`, { timeoutMs: 10_000 })
     return { ok: false, why: 'save', reason: saved.error }
   }
   const { path } = saved

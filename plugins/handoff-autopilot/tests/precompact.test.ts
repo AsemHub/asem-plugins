@@ -363,6 +363,9 @@ test('a failed fork does not mark the approach: the gate retries, gives up after
   await settle($)
   expect(w.forks()).toBe(1)
   expect(w.notes()).toHaveLength(0)
+  // Claude Code puts the plugin's name in front of both.
+  expect(w.statuses).toContain('writing a handoff note before auto-compact…')
+  expect(w.toasts).toEqual(['Pre-compact note not written: the model request ended with api-error.'])
   await step($, w, 330_000)
   await settle($)
   await step($, w, 335_000)
@@ -656,7 +659,7 @@ test('a note that cannot be saved counts as a failed try and says why', withHand
   await begin($, w)
   await step($, w, 325_000)
   await settle($)
-  expect(w.toasts.at(-1)).toContain('could not be saved: cannot write')
+  expect(w.toasts.at(-1)).toBe('Pre-compact note could not be saved: cannot write')
   expect((await rows($)).find(x => x.stage === 'precompact-done')).toMatchObject({ ok: false, why: 'save' })
 })
 

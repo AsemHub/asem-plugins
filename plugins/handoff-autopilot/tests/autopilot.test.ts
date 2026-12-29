@@ -3,7 +3,7 @@ import type { Engine } from 'claude-code/testing'
 import type { On, RenderElement } from 'claude-code'
 
 import { crossedInto, frontMatterOf, headingOf, isOpenNote, isSkillNote, levelOf, wasLoaded } from '../hooks/logic'
-import { answerBash, answerHandoff, FOLDER, INFO, LOADED_TEXT, noteText, SAVE, withHandoff } from './fake-handoff'
+import { answerBash, answerHandoff, FOLDER, INFO, LOADED_TEXT, NAMED_AGAIN, noteText, SAVE, withHandoff } from './fake-handoff'
 
 const T = { warnAt: 30, bandAt: 38, urgentAt: 50 }
 const HOME = '/home/t'
@@ -103,7 +103,11 @@ function world(on: On, opts: { percent: number; info?: () => object }) {
   on('turn.complete', ($, e) => ({ text: e.answer }))
   on('session.end', ($, e) => ({ sessionId: e.sessionId }))
   on('session.compact', () => ({ messages: [SUMMARY], tokensBefore: percent * 1000, tokensAfter: 4_000 }))
-  on('ui.status', () => ({ value: undefined }))
+  const statuses: (string | undefined)[] = []
+  on('ui.status', ($, e) => {
+    statuses.push(e.text)
+    return { value: undefined }
+  })
   const toasts: string[] = []
   on('ui.toast', ($, e) => {
     toasts.push(e.text)
@@ -131,7 +135,7 @@ function world(on: On, opts: { percent: number; info?: () => object }) {
     readsLeft = n
     return () => release()
   }
-  return { clock, ran, injected, toasts, listed, asked, failing, put, putAt, remove, runBash, save, holdRead, isHeld: () => readsLeft <= 0, setPercent: (p: number) => (percent = p), setBusy: (b: boolean) => (busy = b) }
+  return { clock, ran, injected, toasts, statuses, listed, asked, failing, put, putAt, remove, runBash, save, holdRead, isHeld: () => readsLeft <= 0, setPercent: (p: number) => (percent = p), setBusy: (b: boolean) => (busy = b) }
 }
 
 const completeTurn = ($: Engine, turnId = 't') =>
@@ -662,7 +666,7 @@ test('a turn that begins and ends while the run waits to clear stops it', withHa
   w.setBusy(false)
   await w.clock.advance(60_000)
   expect(clearedOrLeft(w)).toEqual([])
-  expect(w.toasts.at(-1)).toContain('a new turn began first')
+  expect(w.toasts.at(-1)).toContain('A new turn began first')
 })
 
 test('Esc ends a run that still waits for the note', withHandoff(), async ($, on) => {
@@ -822,7 +826,7 @@ test('a message typed into the running turn ends the run and says where the note
   await savedRun($, w)
   await $.prompt.submit(typed('also handle the empty case', 't'))
   expect(await isRunning($)).toBe(false)
-  expect(w.toasts.at(-1)).toContain('you sent a message')
+  expect(w.toasts.at(-1)).toContain('You sent a message')
   expect(w.toasts.at(-1)).toContain(`${FOLDER}/${NAME}`)
   await completeTurn($)
   await w.clock.advance(20 * 60_000)
@@ -906,4 +910,23 @@ test('when the note is gone, the message does not say that it is saved', withHan
   await press($, 'cancel')
   expect(w.toasts.at(-1)).toContain('Nothing was cleared')
   expect(w.toasts.at(-1)).not.toContain('saved')
+})
+
+// Claude Code puts the plugin's name in front of every toast and status text.
+test('neither the status line nor the message at the end of a run says the plugin name again', withHandoff(), async ($, on) => {
+  const w = world(on, { percent: 41 })
+  await $.session.start(START)
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  expect(w.statuses.at(-1)).toBe('writing the handoff note…')
+  await w.clock.advance(100)
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't', reason: 'aborted' })
+  expect(w.toasts.at(-1)).toBe('The turn was interrupted. Nothing was cleared.')
+
+  await $.command.run({ command: 'handoff-clear', args: '', ...composer })
+  await w.clock.advance(100)
+  await w.save($, '20260102-030405-demo-work.md')
+  await completeTurn($)
+  await w.clock.advance(100)
+  expect(w.statuses).toContain('Demo work · note saved · clear…')
+  expect([...w.toasts, ...w.statuses].filter(t => t !== undefined && NAMED_AGAIN.test(t))).toEqual([])
 })

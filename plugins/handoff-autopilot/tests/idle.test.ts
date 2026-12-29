@@ -187,7 +187,7 @@ test('a reply that is not a note writes nothing and says so', IDLE_ON, async ($,
   await w.clock.advance(45 * MIN)
   expect(w.forks).toHaveLength(1)
   expect(w.notes()).toHaveLength(0)
-  expect(w.toasts.at(-1)).toContain('did not return a note')
+  expect(w.toasts).toEqual(['Idle note not written: the model did not return a note.'])
 })
 
 test('a /handoff note written in the stretch\'s last turn covers it: no tool-less note buries it', IDLE_ON, async ($, on) => {
@@ -356,7 +356,7 @@ test('a note that cannot be saved says why and announces nothing', IDLE_ON, asyn
   await $.session.start(START)
   await completeTurn($)
   await w.clock.advance(45 * MIN)
-  expect(w.toasts.at(-1)).toContain('could not be saved: cannot write')
+  expect(w.toasts).toEqual(['Idle note could not be saved: cannot write'])
   expect(w.notifications).toEqual([])
 })
 

@@ -68,3 +68,6 @@ export function answerBash(on: On) {
 /** A note file as the handoff plugin writes it. */
 export const noteText = (o: { title?: string; status?: string; writtenBy?: string; body?: string } = {}) =>
   `---\nstatus: ${o.status ?? 'open'}\nwritten-by: ${o.writtenBy ?? 'skill'}\ngit: main 1234567\n---\n\n${o.body ?? `# ${o.title ?? 'Demo work'}\n\n## Goal\nA demo.\n`}`
+
+/** A text that starts with a name Claude Code already shows in front of it. */
+export const NAMED_AGAIN = /^\s*handoff(-autopilot)?:/i

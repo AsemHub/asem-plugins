@@ -2,6 +2,10 @@
 
 Each plugin has its own version number, in its `plugin.json`.
 
+## Unreleased
+
+- `handoff-autopilot`: messages and status texts no longer repeat the plugin's name, which Claude Code already shows.
+
 ## First public release
 
 - `handoff` 1.0.0
