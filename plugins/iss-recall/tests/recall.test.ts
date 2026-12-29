@@ -1,7 +1,9 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
+import type { Engine } from 'claude-code/testing'
 import type { On, ToolCallResult } from 'claude-code'
 
 import { errorWindow, parseIssues, score } from '../hooks/logic'
+import { failedOutput } from '../hooks/printed-status'
 
 const HOME = '/home/t'
 const REPO = '/home/t/repos/app' // has docs/known-issues.md and .git
@@ -36,11 +38,11 @@ const ISSUES = `# Known issues
 const EXPORT_ERR =
   "Exit code 1\nsrc/export.ts:41\nTypeError: Cannot read properties of undefined (reading 'postalCode')\n    at formatAddress (src/export.ts:41:22)"
 
-type World = { clock: ReturnType<typeof mock.clock>; files: Record<string, string>; mtime: number; failWith: string | undefined; reads: number }
+type World = { clock: ReturnType<typeof mock.clock>; files: Record<string, string>; mtime: number; failWith: string | undefined; prints: string; reads: number }
 
 /** A file map behind $.fs, the session in REPO, and a bottom Bash stub that fails with `failWith`. */
 function world(on: On, cwd = REPO): World {
-  const w: World = { clock: mock.clock(on), files: { [FILE]: ISSUES }, mtime: 1, failWith: EXPORT_ERR, reads: 0 }
+  const w: World = { clock: mock.clock(on), files: { [FILE]: ISSUES }, mtime: 1, failWith: EXPORT_ERR, prints: 'ok', reads: 0 }
   mock.store(on)
   mock.env(on, { HOME })
   const dirs = [`${REPO}/.git`, `${BARE}/.git`]
@@ -59,7 +61,7 @@ function world(on: On, cwd = REPO): World {
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('tool.call', (): ToolCallResult =>
-    w.failWith === undefined ? { result: 'ok', text: 'ok' } : { isError: true, result: w.failWith, text: w.failWith },
+    w.failWith === undefined ? { result: w.prints, text: w.prints } : { isError: true, result: w.failWith, text: w.failWith },
   )
   return w
 }
@@ -241,4 +243,108 @@ test('at most maxMatches entries in one note', { options: { maxMatches: 1 } }, a
   await $.session.start(START)
   const note = ctx(await $.tool.call({ tool: 'Bash', command: 'npm run preview' }))
   expect(note.split('\n').length).toBe(1)
+})
+
+// ---- a failure inside a line that succeeds: only a printed exit status shows it
+
+const SHOP = `# Known issues
+
+## ISS-001: The build stops without a region
+
+**Symptom**: \`sh build.sh\` prints \`Error: SHOP_REGION is not set in settings.ini\`.
+**Root cause**: a fresh checkout has no SHOP_REGION in settings.ini.
+`
+const SOURCE = '#!/bin/sh\ngrep -q SHOP_REGION settings.ini || { echo "Error: SHOP_REGION is not set in settings.ini"; exit 1; }'
+const SHOP_ERR = 'Error: SHOP_REGION is not set in settings.ini'
+
+/** One Bash call that succeeds as a whole and prints `text`; answers the note. */
+async function noteAfter($: Engine, on: On, command: string, text: string): Promise<string> {
+  const w = world(on)
+  w.files[FILE] = SHOP
+  w.failWith = undefined
+  w.prints = text
+  await $.session.start(START)
+  return ctx(await $.tool.call({ tool: 'Bash', command }))
+}
+
+const COMPOUND = 'cat build.sh && echo "--- run ---" && sh build.sh; echo "exit=$?"; git status -sb'
+
+test('a failure in the middle of a line that succeeds is found by the exit status it prints', async ($, on) => {
+  const note = await noteAfter($, on, COMPOUND, `${SOURCE}\n--- run ---\n${SHOP_ERR}\nexit=1\n## main`)
+  expect(note).toContain('iss-recall: possible match: ISS-001 — ')
+})
+
+test('the same line with exit status 0 gets nothing, though it prints the error text of the script', async ($, on) => {
+  expect(await noteAfter($, on, COMPOUND, `${SOURCE}\n--- run ---\nbuilt 3 pages\nexit=0\n## main`)).toBe('')
+})
+
+test('a line that succeeds and prints no exit status costs nothing', async ($, on) => {
+  const w = world(on)
+  w.files[FILE] = SHOP
+  w.failWith = undefined
+  w.prints = `${SHOP_ERR}\nexit=1`
+  await $.session.start(START)
+  expect(ctx(await $.tool.call({ tool: 'Bash', command: 'cat build.log' }))).toBe('')
+  expect(w.reads).toBe(0)
+})
+
+test('the known-issues file in the same line still turns the check off', async ($, on) => {
+  expect(await noteAfter($, on, 'sh build.sh; echo "exit=$?"; cat docs/known-issues.md', `${SHOP_ERR}\nexit=1\n${SHOP}`)).toBe('')
+})
+
+describe('failedOutput: the output of the part whose printed exit status is not 0', () => {
+  const found: [name: string, command: string, text: string, output: string][] = [
+    ['only the part after the separator', COMPOUND, `${SOURCE}\n--- run ---\nboom\nexit=1\n## main`, 'boom'],
+    ['a chain is one part', 'cd app && npm run lint && npm test; echo "EXIT: $?"', 'lint ok\nboom\nEXIT: 2', 'lint ok\nboom'],
+    ['${PIPESTATUS[0]} behind a pipe', 'npm test 2>&1 | tail -20; echo "exit=${PIPESTATUS[0]}"', 'boom\nexit=1', 'boom'],
+    ['an echo that did not run', 'npm run build && echo "BUILD OK"; echo "exit=$?"', 'boom\nexit=1', 'boom'],
+    ['|| echo', "sh a.sh || echo 'failed with' $?", 'boom\nfailed with 3', 'boom'],
+    ['the second of two with the same label', 'sh a.sh; echo "exit=$?"\nsh b.sh; echo "exit=$?"', 'fine\nexit=0\nboom\nexit=1', 'boom'],
+    ['both of two', 'sh a.sh; echo "a=$?"; sh b.sh; echo "b=$?"', 'boom a\na=1\nboom b\nb=1', 'boom a\nboom b'],
+    ['comments, wrappers and assignments', '# build it\nCI=1 timeout 60 sh a.sh 2>&1; echo "exit=$?" # status', 'boom\nexit=1', 'boom'],
+    ['git, when it does not print stored text', 'git push; echo "exit=$?"', 'boom\nexit=1', 'boom'],
+  ]
+  for (const [name, command, text, output] of found) test(name, () => expect(failedOutput(command, text)).toBe(output))
+
+  const nothing: [name: string, command: string, text: string][] = [
+    ['every status is 0', 'sh a.sh; echo "exit=$?"', 'boom\nexit=0'],
+    ['no status is printed', 'sh a.sh; sh b.sh', 'boom\nexit=1'],
+    ['a log is printed in the same part', 'cat build.log; sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['a log is printed by a pipe', 'cat build.log | sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['a log is printed behind a wrapper', 'sudo /usr/bin/tail -5 build.log; sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['a stored log is printed', 'docker logs web && sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['git history is printed', 'git -C app log -3; sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['1 is the answer of grep', 'npm test; grep -q x a.txt; echo "exit=$?"', 'boom\nexit=1'],
+    ['1 is the answer of grep behind a pipe', 'npm test | grep FAIL; echo "exit=$?"', 'boom\nexit=1'],
+    ['1 is the answer of test', 'npm test; [ -f out.js ]; echo "exit=$?"', 'boom\nexit=1'],
+    ['1 is the answer of test in front of &&', 'npm test; test -f out.js && sh a.sh; echo "exit=$?"', 'boom\nexit=1'],
+    ['the output holds the label too', 'sh a.sh; echo "exit=$?"', 'boom\nexit=1\nmore\nexit=0'],
+    ['the output holds the separator too', 'sh a.sh; echo "---"; sh b.sh; echo "exit=$?"', 'boom\n---\nmore\n---\nboom\nexit=1'],
+    ['a skipped echo, and a log with the same label after it', 'sh a.sh || echo "exit=$?"; cat build.log', 'fine\nboom\nexit=1'],
+    ['a skipped echo, and a log with the same label before it', 'cat build.log\nsh a.sh && echo "exit=$?"; echo done', 'boom\nexit=1\ndone'],
+    ['a skipped echo over two lines', 'sh a.sh ||\n  echo "exit=$?"; cat build.log', 'fine\nboom\nexit=1'],
+    ['a skipped separator that the printed file holds too', 'cat notes.md && test -f x && echo "---" && sh a.sh; echo "exit=$?"', 'notes\n---\nboom\nexit=1'],
+    ['the label is not a line of its own', 'sh a.sh; echo "exit=$?"', 'boomexit=1'],
+    ['a status without a label', 'sh a.sh; echo $?', 'boom\n1'],
+    ['a status in single quotes', "sh a.sh; echo 'exit=$?'", 'boom\nexit=1'],
+    ['a status that goes to a file', 'sh a.sh; echo "exit=$?" > status.txt', 'boom\nexit=1'],
+    ['a label with another variable', 'sh a.sh; echo "$NAME exit=$?"', 'boom\nexit=1'],
+    ['the output starts as a stored file', 'sh a.sh; echo "exit=$?"', '<persisted-output>\nboom\nexit=1'],
+    ['not a possible status', 'sh a.sh; echo "exit=$?"', 'boom\nexit=256'],
+    ['a loop', 'for f in a b; do sh $f; echo "exit=$?"; done', 'boom\nexit=1'],
+    ['a subshell', '(sh a.sh; echo "exit=$?")', 'boom\nexit=1'],
+    ['a substitution', 'sh "$(pick)"; echo "exit=$?"', 'boom\nexit=1'],
+    ['a heredoc', 'sh <<X\necho boom\nX\necho "exit=$?"', 'boom\nexit=1'],
+    ['a background job', 'sh a.sh & echo "exit=$?"', 'boom\nexit=1'],
+    ['an open quote', 'sh a.sh; echo "exit=$?', 'boom\nexit=1'],
+  ]
+  for (const [name, command, text] of nothing) test(`nothing: ${name}`, () => expect(failedOutput(command, text)).toBeUndefined())
+
+  test('a long line is read in a moment', () => {
+    const many = Array.from({ length: 5_000 }, (_, i) => `sh a${i}.sh; echo "s${i}=$?"`).join('; ')
+    const out = Array.from({ length: 5_000 }, (_, i) => `s${i}=0`).join('\n')
+    const t0 = Date.now()
+    expect(failedOutput(many, out)).toBeUndefined()
+    expect(Date.now() - t0).toBeLessThan(1_000)
+  })
 })

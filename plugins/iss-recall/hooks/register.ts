@@ -2,6 +2,7 @@ import type { EngineInterface, PluginOptions, Register } from 'claude-code'
 
 import { contentTokens, errorWindow, leadingCd, noteFor, parseIssues, resolvePath, score } from './logic'
 import type { Index, Thresholds } from './logic'
+import { failedOutput } from './printed-status'
 
 type Engine = EngineInterface
 
@@ -135,10 +136,13 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const ran = await next(e)
-    // Success, deny, or no text: nothing to recall, and no $ call spent on it.
-    if (ran.isError !== true || typeof ran.text !== 'string') return ran
+    if (typeof ran.text !== 'string') return ran
     try {
-      const note = await recall($, String(e.command ?? ''), ran.text)
+      const command = String(e.command ?? '')
+      const failed = ran.isError === true ? ran.text : failedOutput(command, ran.text)
+      // Success, or a deny: nothing to recall, and no $ call spent on it.
+      if (failed === undefined) return ran
+      const note = await recall($, command, failed)
       return note ? { ...ran, context: [...(ran.context ?? []), note] } : ran
     } catch (err) {
       await trace($, 'failed', { error: String(err).slice(0, 200), hint: 'see the recall() step that threw; the tool result went through unchanged' }).catch(() => undefined)

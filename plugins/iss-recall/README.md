@@ -46,7 +46,8 @@ directory".
 
 ## How it matches
 
-- Only failed Bash commands are checked.
+- Only failures are checked: a Bash command that fails, or a part of one that prints its own exit status and fails, as in
+  `sh build.sh; echo "exit=$?"; git status`. See [Failures inside a longer command](#failures-inside-a-longer-command).
 - The file is looked for from the folder the command runs in (a leading `cd` counts) up to the top of the
   repository, at most 12 folders.
 - An error matches an entry when it shares enough words with it, rare words counting more, and at least one of them looks
@@ -54,6 +55,19 @@ directory".
 - The same entry is not repeated for the same command within ten minutes.
 
 `/iss-recall` shows which file is used, the limits, and the latest decisions with their reasons.
+
+### Failures inside a longer command
+
+A line such as `cat build.sh && echo "--- run ---" && sh build.sh; echo "exit=$?"; git status` succeeds as a whole, even when
+`sh build.sh` fails. The output alone does not show that: a log, a search hit or the script itself can contain the same error text.
+So the plugin goes by the exit status that the line prints. When it is not 0, the output before it is compared, back to the
+`echo` before that. This needs:
+
+- an `echo` with a word and `$?` or `${PIPESTATUS[0]}`, such as `echo "exit=$?"`, whose text is a line of its own in the output
+- no command in that part that prints stored text (`cat`, `tail`, `git log`, ...) or whose status is an answer (`grep`, `diff`,
+  `test`, ...)
+
+If it is not clear which output belongs to the failure, there is no note.
 
 ## Settings
 
@@ -68,6 +82,9 @@ Change them in `/config`.
 ## Limits
 
 - The file name and the `ISS-<number>` headings are fixed.
+- A failure that Claude Code sees as a success is missed unless the line prints the exit status as described above. Examples:
+  `npm test | tail`, `npm test || true`, a bare `echo $?`, `code=$?` printed later, and lines with loops, subshells, `$(...)`,
+  heredocs or `&`.
 - Matching compares words, not meaning. An entry that describes the problem without its error text is rarely found.
 - Words are compared in the Latin alphabet, and the common words it ignores are English. For errors in other languages, quote the
   exact error text.
