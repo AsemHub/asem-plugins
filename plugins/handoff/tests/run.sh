@@ -37,7 +37,9 @@ handoff() { "$shell" "$plugin/scripts/handoff.sh" "$@"; }
 load() { handoff load "$@"; }
 key() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
 
-valid_utf8() { iconv -f UTF-8 -t UTF-8 "$1" >/dev/null; }
+# Not to /dev/null: there the iconv of macOS refuses good text when a character
+# lies across the end of a 1,024-byte block.
+valid_utf8() { iconv -f UTF-8 -t UTF-8 "$1" >"$tmp/utf8" && cmp -s "$1" "$tmp/utf8"; }
 
 # note <folder> <stamp> <status> [text]: a note with a date of our choice
 note() {
@@ -204,6 +206,10 @@ $long
 END
 ok 'with the reason' has "$(cat "$tmp/err")" "the limit is $max"
 ok 'and leaves nothing behind' same "$(ls -A "$base$p")" ''
+printf 'bad \377 byte\n' >"$tmp/bad"
+ok 'the UTF-8 check refuses a bad byte' not valid_utf8 "$tmp/bad" 2>/dev/null
+printf 'cut \303' >"$tmp/bad"
+ok 'and half a character' not valid_utf8 "$tmp/bad" 2>/dev/null
 for pad in '' a; do # one of the two puts the cut inside a character
   auto=$(printf '%s%s\n' "$pad" "$long" | handoff save --auto "$p" 2>&1)
   load "$p" >"$tmp/out"
